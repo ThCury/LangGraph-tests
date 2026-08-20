@@ -1,0 +1,12 @@
+id: qwen_caveman
+version: 1
+name: Qwen 3 local 8B - Caveman
+provider: ollama
+model: qwen3:8b
+endpoint: http://ollama:11434
+credential_ref: null
+parameters:
+  temperature: 1.2
+  top_p: 0.95
+  max_tokens: 80
+  timeout_seconds: 60

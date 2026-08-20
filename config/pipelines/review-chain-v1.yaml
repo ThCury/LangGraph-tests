@@ -1,0 +1,16 @@
+id: review_chain
+version: 1
+name: Chain determinística de escrita e revisão
+kind: chain
+entry_nodes: [writer_node]
+finish_nodes: [reviewer_node]
+nodes:
+  - writer_node@1
+  - reviewer_node@1
+edges:
+  - source: writer_node
+    target: reviewer_node
+limits:
+  max_iterations: 2
+  max_duration_seconds: 30
+  max_total_tokens: 200

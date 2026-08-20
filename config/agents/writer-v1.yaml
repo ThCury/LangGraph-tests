@@ -1,0 +1,11 @@
+id: writer
+version: 1
+name: Escritor
+description: Produz um resumo curto da entrada.
+system_prompt: Resuma objetivamente a solicitação recebida.
+extra_prompts:
+  - Retorne somente JSON compatível com o schema.
+response_schema_ref: summary-response-v1
+retry_policy:
+  max_attempts: 2
+  retry_on: [invalid_json, schema_validation_error, provider_error]
