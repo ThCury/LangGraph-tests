@@ -1,0 +1,15 @@
+id: caveman_anthropic_pipeline
+version: 1
+name: Pipeline do homem das cavernas (Anthropic)
+kind: single_node
+entry_nodes:
+  - gruk_anthropic_node
+finish_nodes:
+  - gruk_anthropic_node
+nodes:
+  - gruk_anthropic_node@1
+edges: []
+limits:
+  max_iterations: 1
+  max_duration_seconds: 90
+  max_total_tokens: 300

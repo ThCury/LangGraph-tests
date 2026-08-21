@@ -9,9 +9,11 @@ Pause novas execuções e espere os workers terminarem ou cancele-as com seguran
 
 ```powershell
 $tag = "agent-platform-$(Get-Date -Format yyyyMMdd-HHmmss)"
-docker compose exec cassandra nodetool flush agent_platform
-docker compose exec cassandra nodetool snapshot -t $tag agent_platform
-docker compose exec cassandra nodetool listsnapshots
+docker compose --env-file .env -f code/docker/compose.yaml `
+  exec cassandra nodetool flush agent_platform
+docker compose --env-file .env -f code/docker/compose.yaml `
+  exec cassandra nodetool snapshot -t $tag agent_platform
+docker compose --env-file .env -f code/docker/compose.yaml exec cassandra nodetool listsnapshots
 ```
 
 Copie os arquivos do snapshot para armazenamento fora do volume, registrando tag, versão das

@@ -90,7 +90,7 @@ services:
       retries: 30
 
   cassandra-migrate:
-    build: ./backend
+    image: ${BACKEND_IMAGE}
     command: python -m app.infrastructure.cassandra.migrate
     depends_on:
       cassandra:
@@ -128,9 +128,9 @@ services:
         condition: service_healthy
 
   api:
-    build: ./backend
+    image: ${BACKEND_IMAGE}
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
-    env_file: .env
+    env_file: ../../.env
     depends_on:
       cassandra-migrate:
         condition: service_completed_successfully
@@ -138,9 +138,9 @@ services:
         condition: service_healthy
 
   worker:
-    build: ./backend
+    image: ${BACKEND_IMAGE}
     command: python -m app.worker
-    env_file: .env
+    env_file: ../../.env
     depends_on:
       cassandra-migrate:
         condition: service_completed_successfully
@@ -150,7 +150,7 @@ services:
         condition: service_completed_successfully
 
   frontend:
-    build: ./frontend
+    build: ../frontend
     ports:
       - "3000:80"
     depends_on:
@@ -169,60 +169,31 @@ Compose principal. Em CI, um modelo menor ou um fake de LLM evitará baixar vár
 ## 3. Estrutura-alvo do repositório
 
 ```text
-backend/
-├── app/
-│   ├── api/
-│   │   ├── routes/
-│   │   ├── schemas/
-│   │   └── sse/
-│   ├── domain/
-│   │   ├── agents/
-│   │   ├── llms/
-│   │   ├── nodes/
-│   │   ├── pipelines/
-│   │   ├── runs/
-│   │   └── events/
-│   ├── application/
-│   │   ├── commands/
-│   │   ├── queries/
-│   │   └── services/
-│   ├── infrastructure/
-│   │   ├── cassandra/
-│   │   ├── messaging/
-│   │   ├── observability/
-│   │   └── secrets/
-│   ├── orchestrator/
-│   │   ├── llm_factory.py
-│   │   └── providers/
+code/
+├── backend/
+│   ├── app/
+│   ├── migrations/
+│   └── tests/
+├── frontend/
+│   └── src/
+├── config/
+│   ├── llms/
 │   ├── agents/
-│   ├── node/
-│   ├── pipeline/
-│   └── worker/
-├── migrations/
-└── tests/
-frontend/
-├── src/
-│   ├── api/
-│   ├── components/
-│   ├── pages/
+│   ├── nodes/
 │   ├── pipelines/
-│   ├── runs/
-│   └── events/
-└── tests/
-config/
-├── llms/
-├── agents/
-├── nodes/
-└── pipelines/
+│   └── schemas/
+└── docker/
+    ├── compose.yaml
+    ├── compose.gpu.yaml
+    ├── otel-collector.yaml
+    └── prometheus.yaml
 examples/
 └── caveman/
-docker/
-compose.yaml
 .env.example
 ```
 
-O código atual em `code/src` será migrado gradualmente, preservando as factories como camada de
-construção. Não será necessário fazer toda a reorganização antes de entregar o primeiro teste.
+API, worker, migrations e inicializador usam a mesma imagem de backend; o Compose consolidado
+fica em `code/docker/compose.yaml`.
 
 ## 4. Configurações
 

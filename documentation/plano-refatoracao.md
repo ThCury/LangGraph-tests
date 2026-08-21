@@ -224,7 +224,7 @@ campos reservados.
 Entregas:
 
 - `StateFactory` que constrói o estado do LangGraph a partir dos canais declarados, substituindo
-  o `NodeState` fixo de `code/src/node/node_factory.py`.
+  o `NodeState` fixo de `code/backend/app/node/node_factory.py`.
 - `messages`, `responses` e `usage` passam a ser canais padrão injetados, não o universo do
   estado.
 - `PipelineFactory` deixa de receber objetos `Node` já construídos e passa a receber uma
@@ -243,7 +243,7 @@ Entregas:
 - `LLMSpec` tipada com `model`, `temperature`, `top_p`, `max_tokens`, `timeout_seconds` e
   `response_schema`. O adapter traduz para os parâmetros do provedor.
 - Remoção do repasse de `**options` diretamente ao `ChatOllama` em
-  `code/src/orchestrator/llm_factory.py`.
+  `code/backend/app/orchestrator/llm_factory.py`.
 - Remoção do parsing de `prompt_eval_count` e `eval_count` de dentro do node. O adapter devolve
   `Usage` normalizado com `source` entre `provider`, `estimated` e `unavailable`.
 - Adapter `fake` determinístico, com tokens e latência configuráveis, para uso na CI.

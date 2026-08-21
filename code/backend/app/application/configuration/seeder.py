@@ -165,9 +165,7 @@ def catalog_seed_records(catalog: Catalog) -> list[SeedRecord]:
         }
         records.append(_seed_record("node", definition, payload))
     for definition in sorted(catalog.pipelines.values(), key=_sort_key):
-        snapshot = catalog.build_pipeline(
-            definition.pipeline_id, definition.version
-        ).snapshot()
+        snapshot = catalog.pipeline_snapshot(definition.pipeline_id, definition.version)
         payload = {
             "kind": definition.kind.value,
             "graph": {
@@ -200,7 +198,18 @@ def _seed_record(
         for attribute in ("llm_config_id", "agent_id", "node_id", "pipeline_id")
         if hasattr(definition, attribute)
     )
-    checksum = hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+    # The checksum covers every immutable field, not only the storage payload.
+    # This prevents a renamed definition from silently reusing the same version.
+    checksum_payload = {
+        "kind": kind,
+        "definition_id": definition_id,
+        "version": definition.version,
+        "name": definition.name,
+        "created_by": definition.created_by or "yaml-seed",
+        "created_at": definition.created_at,
+        "payload": payload,
+    }
+    checksum = hashlib.sha256(_canonical_json(checksum_payload).encode("utf-8")).hexdigest()
     return SeedRecord(
         kind=kind,
         definition=VersionedDefinition(

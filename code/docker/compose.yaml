@@ -1,5 +1,13 @@
 name: agent-pipeline-platform
 
+x-backend-service: &backend-service
+  image: ${BACKEND_IMAGE:-agent-pipeline-platform-backend:local}
+  build:
+    context: ..
+    dockerfile: backend/Dockerfile
+  env_file:
+    - ../../.env
+
 services:
   cassandra:
     image: ${CASSANDRA_IMAGE:-cassandra:5.0}
@@ -22,11 +30,8 @@ services:
     restart: unless-stopped
 
   cassandra-migrate:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
+    <<: *backend-service
     command: python -m app.infrastructure.cassandra.migrate
-    env_file: .env
     depends_on:
       cassandra:
         condition: service_healthy
@@ -65,22 +70,18 @@ services:
     restart: unless-stopped
 
   ollama-init:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
+    <<: *backend-service
     command: python -m app.orchestrator.pull_models
-    env_file: .env
     depends_on:
       ollama:
         condition: service_healthy
     restart: "no"
 
   api:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
+    <<: *backend-service
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
-    env_file: .env
+    environment:
+      OTEL_SERVICE_NAME: agent-platform-api
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
@@ -103,11 +104,10 @@ services:
     restart: unless-stopped
 
   worker:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
+    <<: *backend-service
     command: python -m app.worker.main
-    env_file: .env
+    environment:
+      OTEL_SERVICE_NAME: agent-platform-worker
     expose:
       - "${WORKER_METRICS_PORT:-9101}"
     depends_on:
@@ -120,8 +120,9 @@ services:
     restart: unless-stopped
 
   frontend:
+    image: ${FRONTEND_IMAGE:-agent-pipeline-platform-frontend:local}
     build:
-      context: frontend
+      context: ../frontend
       args:
         VITE_API_URL: /api
     ports:
@@ -131,7 +132,45 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.136.0
+    profiles: [observability]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.6.0
+    profiles: [observability]
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    profiles: [observability]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
 volumes:
   cassandra_data:
   rabbitmq_data:
   ollama_models:
+  prometheus_data:
+  grafana_data:

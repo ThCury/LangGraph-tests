@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 
 import yaml
 from jsonschema import Draft202012Validator, SchemaError
+from langchain_core.language_models import BaseChatModel
 
 from app.domain import (
     AgentVersion,
@@ -22,7 +24,7 @@ from app.domain import (
     RetryPolicy,
 )
 from app.node import NodeFactory
-from app.orchestrator import LLMFactory
+from app.orchestrator import FakeChatModel, LLMFactory
 from app.pipeline import Pipeline, PipelineFactory
 
 DefinitionKey = tuple[str, int]
@@ -54,6 +56,16 @@ class Catalog:
         """Build an executable graph from an immutable catalog version."""
 
         return build_pipeline(self, pipeline_id, version)
+
+    def pipeline_snapshot(self, pipeline_id: str, version: int | None = None) -> dict[str, Any]:
+        """Build a provider-independent snapshot without resolving runtime credentials."""
+
+        return build_pipeline(
+            self,
+            pipeline_id,
+            version,
+            llm_builder=_validation_llm,
+        ).snapshot()
 
 
 class CatalogLoader:
@@ -231,10 +243,21 @@ class CatalogLoader:
                         "em nodes"
                     )
             # Building invokes the same reachability/cycle/router validation used by the worker.
-            build_pipeline(catalog, definition.pipeline_id, definition.version)
+            build_pipeline(
+                catalog,
+                definition.pipeline_id,
+                definition.version,
+                llm_builder=_validation_llm,
+            )
 
 
-def build_pipeline(catalog: Catalog, pipeline_id: str, version: int | None = None) -> Pipeline:
+def build_pipeline(
+    catalog: Catalog,
+    pipeline_id: str,
+    version: int | None = None,
+    *,
+    llm_builder: Callable[[LLMConfigVersion], BaseChatModel] = LLMFactory.create,
+) -> Pipeline:
     definition = catalog.pipeline(pipeline_id, version)
     runtime_nodes = []
     for node in definition.nodes:
@@ -244,7 +267,7 @@ def build_pipeline(catalog: Catalog, pipeline_id: str, version: int | None = Non
             llm_config = llm_config.model_copy(
                 update={"parameters": {**llm_config.parameters, "format": agent.response_schema}}
             )
-        llm = LLMFactory.create(llm_config)
+        llm = llm_builder(llm_config)
         runtime_nodes.append(
             NodeFactory.create(
                 name=node.name,
@@ -288,6 +311,12 @@ def build_pipeline(catalog: Catalog, pipeline_id: str, version: int | None = Non
             limits=definition.limits,
         )
     return replace(runtime, definition=definition)
+
+
+def _validation_llm(_: LLMConfigVersion) -> BaseChatModel:
+    """Validate graph topology without resolving credentials or contacting providers."""
+
+    return FakeChatModel(responses=['{"answer":"catalog-validation"}'])
 
 
 def parse_ref(value: str) -> DefinitionKey:

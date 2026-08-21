@@ -694,7 +694,12 @@ def _infer_llm_config(llm: BaseChatModel, node_name: str) -> LLMConfigVersion:
         or getattr(llm, "_llm_type", "unknown")
     )
     llm_type = getattr(llm, "_llm_type", "unknown")
-    provider = "fake" if "fake" in llm_type else "ollama"
+    if "fake" in llm_type:
+        provider = "fake"
+    elif "anthropic" in llm_type:
+        provider = "anthropic"
+    else:
+        provider = "ollama"
     return LLMConfigVersion(
         llm_config_id=f"{node_name}_{model}",
         name=str(model),

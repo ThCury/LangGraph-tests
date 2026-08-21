@@ -1,5 +1,6 @@
 from threading import Event
 from time import sleep
+from unittest.mock import patch
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage
@@ -47,6 +48,53 @@ def fake_config(responses: list[str]) -> LLMConfigVersion:
         model="fake-qwen",
         parameters={"responses": responses, "input_tokens": 7, "output_tokens": 3},
     )
+
+
+def test_anthropic_factory_maps_versioned_config_and_claude_credential(monkeypatch) -> None:
+    monkeypatch.setenv("CLAUDE_API_KEY", "test-claude-key")
+    config = LLMConfigVersion(
+        llm_config_id="claude_caveman",
+        name="Claude Caveman",
+        provider="anthropic",
+        model="claude-haiku-4-5-20251001",
+        endpoint="https://api.example.test",
+        credential_ref="env://CLAUDE_API_KEY",
+        temperature=1.0,
+        max_tokens=80,
+        timeout_seconds=12,
+        parameters={"max_retries": 2},
+    )
+    sentinel = object()
+
+    with patch("langchain_anthropic.ChatAnthropic", return_value=sentinel) as constructor:
+        result = LLMFactory.create(config)
+
+    assert result is sentinel
+    constructor.assert_called_once_with(
+        model="claude-haiku-4-5-20251001",
+        base_url="https://api.example.test",
+        api_key="test-claude-key",
+        temperature=1.0,
+        max_tokens=80,
+        timeout=12,
+        max_retries=2,
+    )
+
+
+def test_anthropic_factory_reports_missing_referenced_credential(monkeypatch) -> None:
+    import pytest
+
+    monkeypatch.delenv("CLAUDE_API_KEY", raising=False)
+    config = LLMConfigVersion(
+        llm_config_id="claude_caveman",
+        name="Claude Caveman",
+        provider="anthropic",
+        model="claude-haiku-4-5-20251001",
+        credential_ref="env://CLAUDE_API_KEY",
+    )
+
+    with pytest.raises(ValueError, match="defina a variável de ambiente CLAUDE_API_KEY"):
+        LLMFactory.create(config)
 
 
 def caveman_node(responses: list[str], *, name: str = "gruk"):

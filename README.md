@@ -4,16 +4,18 @@ Plataforma para configurar e executar pipelines de agentes com uma LLM diferente
 respostas JSON validadas, auditoria de prompts/tokens/horários e acompanhamento em tempo real.
 
 O primeiro exemplo é a pipeline `caveman_pipeline`: ela usa o Ollama com `qwen3:8b` e o agente
-Gruk. A entrada é guardada na auditoria, mas nunca é enviada ao modelo; Gruk responde somente
-com três a seis vocalizações permitidas pelo JSON Schema. Também há a `review_chain`, com dois
-nodes e duas LLMs fake determinísticas, para testar o fluxo completo sem baixar um modelo.
+Gruk. A pipeline `caveman_anthropic_pipeline` executa exatamente o mesmo agente e contrato com
+o Claude Haiku 4.5 pela API da Anthropic. A entrada é guardada na auditoria, mas nunca é enviada
+ao modelo; Gruk responde somente com três a seis vocalizações permitidas pelo JSON Schema.
+Também há a `review_chain`, com duas LLMs fake determinísticas, para testar o fluxo completo sem
+baixar um modelo nem consumir uma API paga.
 
 ## Arquitetura implementada
 
 ```text
 React/Nginx -- REST + SSE --> FastAPI --> Cassandra
                                   |
-                                  +--> RabbitMQ --> worker --> LangGraph --> Ollama
+                                  +--> RabbitMQ --> worker --> LangGraph --> Ollama / Anthropic
 ```
 
 - Python, LangChain e LangGraph para domínio, agents, nodes e pipelines.
@@ -34,7 +36,8 @@ Pré-requisitos: Docker Desktop com Docker Compose e memória suficiente para Ca
 
 ```powershell
 Copy-Item .env.example .env
-docker compose up --build
+# Substitua CLAUDE_API_KEY no .env pela chave gerada antes de usar a pipeline Anthropic.
+docker compose --env-file .env -f code/docker/compose.yaml up --build
 ```
 
 Depois que os healthchecks concluírem:
@@ -49,33 +52,41 @@ Depois que os healthchecks concluírem:
 Para acompanhar a subida:
 
 ```powershell
-docker compose ps
-docker compose logs -f cassandra-migrate ollama-init api worker
+docker compose --env-file .env -f code/docker/compose.yaml ps
+docker compose --env-file .env -f code/docker/compose.yaml `
+  logs -f cassandra-migrate ollama-init api worker
 ```
 
 Para usar uma GPU NVIDIA compatível:
 
 ```powershell
-docker compose -f compose.yaml -f compose.gpu.yaml up --build
+docker compose --env-file .env `
+  -f code/docker/compose.yaml `
+  -f code/docker/compose.gpu.yaml `
+  up --build
 ```
 
 Para adicionar Prometheus, Grafana e o collector OpenTelemetry:
 
+Defina `OTEL_ENABLED=true` no `.env` e execute:
+
 ```powershell
-docker compose -f compose.yaml -f compose.observability.yaml up --build
+docker compose --env-file .env -f code/docker/compose.yaml `
+  --profile observability up --build
 ```
 
 Parar sem apagar os volumes:
 
 ```powershell
-docker compose down
+docker compose --env-file .env -f code/docker/compose.yaml down
 ```
 
-Não use `docker compose down -v` se quiser preservar Cassandra, modelos e filas.
+Não acrescente `-v` ao comando de encerramento se quiser preservar Cassandra, modelos e filas.
 
 ## Executar Gruk
 
-Na interface, escolha `Pipeline do homem das cavernas`, informe qualquer texto e clique em
+Na interface, escolha `Pipeline do homem das cavernas` para Ollama ou
+`Pipeline do homem das cavernas (Anthropic)` para Claude, informe qualquer texto e clique em
 executar. Uma resposta válida tem este formato:
 
 ```json
@@ -108,6 +119,10 @@ $run = Invoke-RestMethod `
 $run
 ```
 
+Para executar a variante Anthropic, use `caveman_anthropic_pipeline` no campo `pipeline_id` do
+mesmo corpo. A chave é lida de `CLAUDE_API_KEY` pelo `credential_ref`; ela não é armazenada no
+YAML, no Cassandra nem no snapshot da execução.
+
 Consultar resumo e tentativas:
 
 ```powershell
@@ -137,38 +152,40 @@ A pipeline `review_chain` usa dois providers fake com tokens conhecidos. Ela per
 persistência, SSE e interface sem depender do Ollama. Para os testes automatizados:
 
 ```powershell
-python -m venv backend/.venv
-.\backend\.venv\Scripts\Activate.ps1
-python -m pip install -e ".\backend[dev]"
-python -m pytest backend/tests -p no:cacheprovider
-python -m ruff check backend/app backend/tests
+python -m venv code/backend/.venv
+.\code\backend\.venv\Scripts\Activate.ps1
+python -m pip install -e ".\code\backend[dev]"
+python -m pytest code/backend/tests -p no:cacheprovider
+python -m ruff check code/backend/app code/backend/tests
 
-Set-Location frontend
+Set-Location code/frontend
 npm ci
 npm run typecheck
 npm run build
 ```
 
-Os testes de Cassandra real e Ollama dependem dos serviços Docker. O ambiente em que esta
-implementação foi validada não possui o comando `docker`; por isso foram executados testes
-unitários/mockados, build React e validações estáticas, mas não o Compose completo.
+Os testes de Cassandra real e Ollama dependem dos serviços Docker. O Compose consolidado fica
+em `code/docker/compose.yaml`; API, worker, migrations e inicializador reutilizam a mesma imagem
+`agent-pipeline-platform-backend:local`.
 
 ## Estrutura
 
 ```text
-backend/app/
-  agents/          identidade, prompts extras e JSON Schema
-  orchestrator/    registry de providers e construção das LLMs
-  node/            chamada, timeout, retry, tokens e auditoria
-  pipeline/        node único, chain e graph LangGraph
-  application/     casos de uso, snapshot e portas
-  infrastructure/  Cassandra e RabbitMQ
-  api/             REST, SSE e lifecycle
-  worker/          lease, fencing, execução e checkpoints
-frontend/          aplicação React/TypeScript
-config/            seeds versionados de LLMs, agents, nodes e pipelines
-documentation/     requisitos, plano, ADRs e runbooks
-examples/          exemplos de uso
+code/
+  backend/app/
+    agents/          identidade, prompts extras e JSON Schema
+    orchestrator/    registry de providers e construção das LLMs
+    node/            chamada, timeout, retry, tokens e auditoria
+    pipeline/        node único, chain e graph LangGraph
+    application/     casos de uso, snapshot e portas
+    infrastructure/  Cassandra e RabbitMQ
+    api/             REST, SSE e lifecycle
+    worker/          lease, fencing, execução e checkpoints
+  frontend/          aplicação React/TypeScript
+  config/            seeds versionados de LLMs, agents, nodes e pipelines
+  docker/            Compose consolidado, GPU e observabilidade
+documentation/       requisitos, plano, ADRs e runbooks
+examples/            exemplos de uso
 ```
 
 Adicionar um provider não exige alterar agents, nodes ou pipelines: implemente um builder de
@@ -197,5 +214,3 @@ A plataforma foi iniciada para permitir fluxos mais amplos, como PO → Dev → 
 humana, limites de custo e artefatos versionados. A base atual generaliza essa ideia: agents são
 independentes de provider, nodes escolhem a LLM, e pipelines descrevem a conversa como um grafo
 auditável.
-
-O exemplo simples de prompt no terminal continua em `code/` para experimentações isoladas.

@@ -5,10 +5,12 @@
 Sintomas: readiness `cassandra=false`, API 503, worker sem conseguir persistir evento/tentativa.
 
 ```powershell
-docker compose ps cassandra cassandra-migrate
-docker compose logs --tail 300 cassandra cassandra-migrate
-docker compose exec cassandra nodetool status
-docker compose exec cassandra cqlsh -e "DESCRIBE KEYSPACES"
+docker compose --env-file .env -f code/docker/compose.yaml ps cassandra cassandra-migrate
+docker compose --env-file .env -f code/docker/compose.yaml `
+  logs --tail 300 cassandra cassandra-migrate
+docker compose --env-file .env -f code/docker/compose.yaml exec cassandra nodetool status
+docker compose --env-file .env -f code/docker/compose.yaml `
+  exec cassandra cqlsh -e "DESCRIBE KEYSPACES"
 ```
 
 Não force uma run a `completed` manualmente. Recupere o banco e reinicie o worker; lease,
@@ -20,9 +22,11 @@ Uma run já persistida pode permanecer `queued`. Reenvie o mesmo POST com a mesm
 `Idempotency-Key` para obter/republicar a mesma run; não crie outra chave como primeira ação.
 
 ```powershell
-docker compose logs --tail 300 rabbitmq api worker
-docker compose exec rabbitmq rabbitmq-diagnostics -q ping
-docker compose restart rabbitmq worker
+docker compose --env-file .env -f code/docker/compose.yaml `
+  logs --tail 300 rabbitmq api worker
+docker compose --env-file .env -f code/docker/compose.yaml `
+  exec rabbitmq rabbitmq-diagnostics -q ping
+docker compose --env-file .env -f code/docker/compose.yaml restart rabbitmq worker
 ```
 
 Inspecione a dead-letter queue antes de reprocessar. Mensagens devem ser tratadas pelo
@@ -34,8 +38,8 @@ O novo worker só assume depois do lease expirar e recebe um fence token maior. 
 checkpoint e os eventos antes de qualquer intervenção manual.
 
 ```powershell
-docker compose logs --tail 300 worker
-docker compose restart worker
+docker compose --env-file .env -f code/docker/compose.yaml logs --tail 300 worker
+docker compose --env-file .env -f code/docker/compose.yaml restart worker
 ```
 
 Se uma run não avançar apó o tempo do lease, preserve logs e as linhas de `pipeline_run_by_id`,
@@ -44,9 +48,10 @@ Se uma run não avançar apó o tempo do lease, preserve logs e as linhas de `pi
 ## Ollama/modelo indisponível
 
 ```powershell
-docker compose exec ollama ollama list
-docker compose run --rm ollama-init
-docker compose logs --tail 300 ollama ollama-init worker
+docker compose --env-file .env -f code/docker/compose.yaml exec ollama ollama list
+docker compose --env-file .env -f code/docker/compose.yaml run --rm ollama-init
+docker compose --env-file .env -f code/docker/compose.yaml `
+  logs --tail 300 ollama ollama-init worker
 ```
 
 Confirme se `ollama-init` concluiu o download de todos os modelos declarados no catálogo. Erro
