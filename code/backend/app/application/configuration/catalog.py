@@ -1,29 +1,23 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import yaml
-from jsonschema import Draft202012Validator, SchemaError
 from langchain_core.language_models import BaseChatModel
 
+from app.authoring import compilar_catalogo
 from app.domain import (
     AgentVersion,
-    JoinPolicy,
     LLMConfigVersion,
-    LLMProvider,
+    NodeKind,
     NodeVersion,
-    PipelineEdge,
     PipelineKind,
-    PipelineLimits,
     PipelineVersion,
-    RetryPolicy,
 )
-from app.node import NodeFactory
+from app.node import NodeFactory, criar_final, criar_verificacao
 from app.orchestrator import FakeChatModel, LLMFactory
 from app.pipeline import Pipeline, PipelineFactory
 
@@ -69,180 +63,33 @@ class Catalog:
 
 
 class CatalogLoader:
+    """Carrega o catálogo a partir dos arquivos de autoria.
+
+    Todo o conhecimento do formato YAML vive em ``app.authoring``; aqui resta apenas a
+    validação que depende de montar o grafo de verdade.
+    """
+
     def __init__(self, config_dir: str | Path, *, partition_id: str = "default") -> None:
         self.root = Path(config_dir)
         self.partition_id = partition_id
 
     def load(self) -> Catalog:
-        schemas = {
-            path.stem: json.loads(path.read_text(encoding="utf-8"))
-            for path in self._files("schemas", "*.json")
-        }
-        llms = _index(map(self._llm, self._yaml("llms")), "LLM")
-        agents = _index(
-            (self._agent(payload, schemas) for payload in self._yaml("agents")),
-            "agente",
+        compilado = compilar_catalogo(self.root, partition_id=self.partition_id)
+        catalog = Catalog(
+            llms=compilado.llms,
+            agents=compilado.agents,
+            nodes=compilado.nodes,
+            pipelines=compilado.pipelines,
         )
-        nodes = _index(
-            (self._node(payload) for payload in self._yaml("nodes")),
-            "node",
-        )
-        pipelines = _index(
-            (self._pipeline(payload, nodes) for payload in self._yaml("pipelines")),
-            "pipeline",
-        )
-        catalog = Catalog(llms=llms, agents=agents, nodes=nodes, pipelines=pipelines)
-        self._validate_refs(catalog)
         self._validate_pipelines(catalog)
         return catalog
-
-    def _files(self, directory: str, pattern: str) -> list[Path]:
-        path = self.root / directory
-        if not path.exists():
-            raise FileNotFoundError(f"Diretório de configuração ausente: {path}")
-        return sorted(path.glob(pattern))
-
-    def _yaml(self, directory: str) -> list[dict[str, Any]]:
-        payloads = []
-        for path in self._files(directory, "*.yaml"):
-            value = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if not isinstance(value, dict):
-                raise ValueError(f"Configuração precisa ser um objeto: {path}")
-            payloads.append(value)
-        return payloads
-
-    def _llm(self, value: dict[str, Any]) -> LLMConfigVersion:
-        parameters = dict(value.get("parameters", {}))
-        return LLMConfigVersion(
-            **_version_metadata(value),
-            partition_id=self.partition_id,
-            llm_config_id=value["id"],
-            version=value["version"],
-            name=value.get("name", value["id"]),
-            provider=value["provider"],
-            model=value["model"],
-            endpoint=value.get("endpoint"),
-            credential_ref=value.get("credential_ref"),
-            temperature=parameters.pop("temperature", None),
-            max_tokens=parameters.pop("max_tokens", None),
-            timeout_seconds=parameters.pop("timeout_seconds", 60),
-            parameters=parameters,
-        )
-
-    def _agent(
-        self,
-        value: dict[str, Any],
-        schemas: dict[str, dict[str, Any]],
-    ) -> AgentVersion:
-        schema_ref = value["response_schema_ref"]
-        try:
-            schema = schemas[schema_ref]
-        except KeyError as exc:
-            raise ValueError(f"Schema não encontrado: {schema_ref}") from exc
-        try:
-            Draft202012Validator.check_schema(schema)
-        except SchemaError as exc:
-            raise ValueError(f"JSON Schema inválido em {schema_ref}: {exc.message}") from exc
-        return AgentVersion(
-            **_version_metadata(value),
-            partition_id=self.partition_id,
-            agent_id=value["id"],
-            version=value["version"],
-            name=value.get("name", value["id"]),
-            description=value.get("description", ""),
-            system_prompt=value["system_prompt"],
-            extra_prompts=value.get("extra_prompts", []),
-            response_schema=schema,
-            retry_policy=RetryPolicy.model_validate(value.get("retry_policy", {})),
-        )
-
-    def _node(self, value: dict[str, Any]) -> NodeVersion:
-        agent_id, agent_version = parse_ref(value["agent_ref"])
-        llm_id, llm_version = parse_ref(value["llm_ref"])
-        return NodeVersion(
-            **_version_metadata(value),
-            partition_id=self.partition_id,
-            node_id=value["id"],
-            version=value["version"],
-            name=value.get("name", value["id"]),
-            agent_id=agent_id,
-            agent_version=agent_version,
-            llm_config_id=llm_id,
-            llm_config_version=llm_version,
-            input_policy=value.get("input_policy", "include"),
-            context_prompt=value.get("context_prompt"),
-            constant_trigger=value.get("constant_trigger"),
-            timeout_seconds=value.get("timeout_seconds", 60),
-        )
-
-    def _pipeline(
-        self,
-        value: dict[str, Any],
-        nodes: dict[DefinitionKey, NodeVersion],
-    ) -> PipelineVersion:
-        node_definitions = []
-        for reference in value["nodes"]:
-            key = parse_ref(reference)
-            try:
-                node_definitions.append(nodes[key])
-            except KeyError as exc:
-                raise ValueError(f"Node não encontrado: {reference}") from exc
-        edges = [
-            PipelineEdge.model_validate(edge)
-            if isinstance(edge, dict)
-            else PipelineEdge(source=edge[0], target=edge[1])
-            for edge in value.get("edges", [])
-        ]
-        return PipelineVersion(
-            **_version_metadata(value),
-            partition_id=self.partition_id,
-            pipeline_id=value["id"],
-            version=value["version"],
-            name=value.get("name", value["id"]),
-            kind=value.get("kind", "graph"),
-            nodes=node_definitions,
-            edges=edges,
-            entry_nodes=value["entry_nodes"],
-            finish_nodes=value["finish_nodes"],
-            join_policies={
-                target: JoinPolicy(policy)
-                for target, policy in value.get("join_policies", {}).items()
-            },
-            limits=PipelineLimits.model_validate(value.get("limits", {})),
-        )
-
-    @staticmethod
-    def _validate_refs(catalog: Catalog) -> None:
-        for node in catalog.nodes.values():
-            if (node.agent_id, node.agent_version) not in catalog.agents:
-                raise ValueError(f"Agente ausente para node {node.node_id}")
-            if (node.llm_config_id, node.llm_config_version) not in catalog.llms:
-                raise ValueError(f"LLM ausente para node {node.node_id}")
 
     @staticmethod
     def _validate_pipelines(catalog: Catalog) -> None:
         for definition in catalog.pipelines.values():
-            names = [node.name for node in definition.nodes]
-            if definition.kind is PipelineKind.SINGLE_NODE:
-                if definition.entry_nodes != names or definition.finish_nodes != names:
-                    raise ValueError(
-                        f"Pipeline {definition.pipeline_id} single_node deve iniciar e terminar "
-                        f"em {names[0]}"
-                    )
-            elif definition.kind is PipelineKind.CHAIN:
-                expected = list(zip(names, names[1:], strict=False))
-                actual = [(edge.source, edge.target) for edge in definition.edges]
-                if (
-                    definition.entry_nodes != names[:1]
-                    or definition.finish_nodes != names[-1:]
-                    or actual != expected
-                    or any(edge.condition is not None for edge in definition.edges)
-                ):
-                    raise ValueError(
-                        f"Pipeline {definition.pipeline_id} chain diverge da ordem declarada "
-                        "em nodes"
-                    )
-            # Building invokes the same reachability/cycle/router validation used by the worker.
+            # Montar a pipeline aqui roda a mesma validação de alcançabilidade, ciclo e
+            # junção que o worker roda, então um grafo inválido impede a API de subir em
+            # vez de falhar na primeira execução.
             build_pipeline(
                 catalog,
                 definition.pipeline_id,
@@ -261,12 +108,34 @@ def build_pipeline(
     definition = catalog.pipeline(pipeline_id, version)
     runtime_nodes = []
     for node in definition.nodes:
+        if node.node_kind is NodeKind.VERIFICACAO:
+            runtime_nodes.append(
+                criar_verificacao(
+                    name=node.name,
+                    node_id=node.node_id,
+                    version=node.version,
+                    partition_id=node.partition_id,
+                    expressao=node.expression or "",
+                    escreve=node.writes or "",
+                    max_visits=node.max_visits,
+                    on_visits_exceeded=node.on_visits_exceeded,
+                )
+            )
+            continue
+        if node.node_kind is NodeKind.FINAL:
+            runtime_nodes.append(
+                criar_final(
+                    name=node.name,
+                    node_id=node.node_id,
+                    version=node.version,
+                    partition_id=node.partition_id,
+                    desfecho=node.outcome or "concluido",
+                    mensagem=node.outcome_message,
+                )
+            )
+            continue
         agent = catalog.agents[(node.agent_id, node.agent_version)]
         llm_config = catalog.llms[(node.llm_config_id, node.llm_config_version)]
-        if llm_config.provider is LLMProvider.OLLAMA:
-            llm_config = llm_config.model_copy(
-                update={"parameters": {**llm_config.parameters, "format": agent.response_schema}}
-            )
         llm = llm_builder(llm_config)
         runtime_nodes.append(
             NodeFactory.create(
@@ -280,6 +149,10 @@ def build_pipeline(
                 context_prompt=node.context_prompt,
                 constant_trigger=node.constant_trigger,
                 timeout_seconds=node.timeout_seconds,
+                reads=node.reads,
+                writes=node.writes,
+                max_visits=node.max_visits,
+                on_visits_exceeded=node.on_visits_exceeded,
             )
         )
     by_name = {node.name: node for node in runtime_nodes}
@@ -309,6 +182,7 @@ def build_pipeline(
             version=definition.version,
             join_policies=definition.join_policies,
             limits=definition.limits,
+            state_channels=definition.state_channels,
         )
     return replace(runtime, definition=definition)
 

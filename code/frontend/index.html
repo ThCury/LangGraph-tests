@@ -3,8 +3,37 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101b18" />
+    <meta name="theme-color" content="#0b0f0e" />
     <title>Pipelines de agentes</title>
+    <script>
+      /* Resolve o tema antes do primeiro paint.
+       *
+       * Fazer isto em React causaria um flash da paleta errada no carregamento, e usar
+       * `prefers-color-scheme` no CSS obrigaria a escrever a paleta clara duas vezes
+       * (uma na media query, outra no override manual). Marcando `data-tema` aqui, o CSS
+       * tem exatamente dois conjuntos de valores.
+       */
+      (function () {
+        var salvo = null;
+        try {
+          salvo = localStorage.getItem("ui:tema");
+        } catch (e) {
+          /* modo privado sem storage: segue com o padrão */
+        }
+        var pref = salvo === "claro" || salvo === "escuro" || salvo === "auto" ? salvo : "escuro";
+        var efetivo =
+          pref === "auto"
+            ? window.matchMedia("(prefers-color-scheme: light)").matches
+              ? "claro"
+              : "escuro"
+            : pref;
+        var raiz = document.documentElement;
+        raiz.dataset.tema = efetivo;
+        raiz.dataset.temaPref = pref;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", efetivo === "claro" ? "#f7f9f8" : "#0b0f0e");
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

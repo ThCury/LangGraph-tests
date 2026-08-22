@@ -1,7 +1,10 @@
 # Plataforma de pipelines LangGraph
 
-Plataforma para configurar e executar pipelines de agentes com uma LLM diferente por node,
+Plataforma para configurar e executar pipelines de agentes com uma LLM diferente por estado,
 respostas JSON validadas, auditoria de prompts/tokens/horários e acompanhamento em tempo real.
+
+**Para criar agentes e pipelines, comece pelo [INSTRUCTIONS.md](INSTRUCTIONS.md)** — este README
+cobre arquitetura e operação.
 
 O primeiro exemplo é a pipeline `caveman_pipeline`: ela usa o Ollama com `qwen3:8b` e o agente
 Gruk. A pipeline `caveman_anthropic_pipeline` executa exatamente o mesmo agente e contrato com
@@ -105,7 +108,7 @@ $headers = @{
 $body = @{
   partition_id = "default"
   pipeline_id = "caveman_pipeline"
-  pipeline_version = 1
+  pipeline_version = 2
   input = @{ prompt = "Explique computação quântica" }
 } | ConvertTo-Json -Depth 5
 
@@ -175,22 +178,32 @@ code/
   backend/app/
     agents/          identidade, prompts extras e JSON Schema
     orchestrator/    registry de providers e construção das LLMs
+    authoring/       compila o YAML de autoria nos modelos de domínio
+    expressions/     gramática restrita das expressões de transição
+    state/           canais de estado declarados e seus reducers
+    routing/         decisão de transição compartilhada pelo grafo e pelo worker
     node/            chamada, timeout, retry, tokens e auditoria
-    pipeline/        node único, chain e graph LangGraph
+    pipeline/        montagem e validação do grafo LangGraph
     application/     casos de uso, snapshot e portas
     infrastructure/  Cassandra e RabbitMQ
     api/             REST, SSE e lifecycle
     worker/          lease, fencing, execução e checkpoints
   frontend/          aplicação React/TypeScript
-  config/            seeds versionados de LLMs, agents, nodes e pipelines
+  config/
+    agents/          um arquivo por agente (LLM, prompts e schema de saída juntos)
+    pipelines/       um arquivo por pipeline (estados, canais e transições)
   docker/            Compose consolidado, GPU e observabilidade
 documentation/       requisitos, plano, ADRs e runbooks
 examples/            exemplos de uso
 ```
 
-Adicionar um provider não exige alterar agents, nodes ou pipelines: implemente um builder de
-`BaseChatModel` e registre-o em `LLMFactory`. Cada `NodeVersion` referencia explicitamente uma
-versão de agent e uma versão de configuração de LLM.
+Adicionar um provider não exige alterar agentes nem pipelines: implemente um builder de
+`BaseChatModel` e registre-o em `LLMFactory`.
+
+O YAML de autoria é traduzido por `app/authoring/` para os modelos versionados de domínio, que
+continuam sendo o que o worker executa e o que o snapshot imutável serializa. Só
+`app/application/configuration/catalog.py` importa dessa camada — a fronteira é verificada por
+`tests/unit/test_layer_boundary.py`.
 
 ## Segurança e produção
 

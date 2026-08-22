@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from app.application.commands import RunPipelineCommand
 from app.application.configuration.catalog import Catalog
 from app.application.errors import (
+    BrokerUnavailableError,
     DependencyUnavailableError,
     InvalidRequestError,
     NotFoundError,
@@ -53,18 +54,22 @@ class ExecutionService:
         for definition in self.catalog.pipelines.values():
             nodes: list[dict[str, Any]] = []
             for node in definition.nodes:
-                agent = self.catalog.agents[(node.agent_id, node.agent_version)]
-                llm = self.catalog.llms[
-                    (node.llm_config_id, node.llm_config_version)
-                ]
+                agent = self.catalog.agents.get((node.agent_id, node.agent_version))
+                llm = self.catalog.llms.get((node.llm_config_id, node.llm_config_version))
                 nodes.append(
                     {
                         "id": node.node_id,
                         "name": node.name,
-                        "agent": agent.name,
-                        "agent_id": agent.agent_id,
-                        "model": llm.model,
-                        "llm_config_id": llm.llm_config_id,
+                        "kind": node.node_kind.value,
+                        "agent": agent.name if agent is not None else None,
+                        "agent_id": agent.agent_id if agent is not None else None,
+                        "model": llm.model if llm is not None else None,
+                        "llm_config_id": llm.llm_config_id if llm is not None else None,
+                        "outcome": node.outcome,
+                        "reads": list(node.reads),
+                        "writes": node.writes,
+                        "expression": node.expression,
+                        "max_visits": node.max_visits,
                     }
                 )
             values.append(
@@ -278,9 +283,10 @@ class ExecutionService:
                 )
             )
         except Exception as exc:
-            raise DependencyUnavailableError(
+            raise BrokerUnavailableError(
                 "Execucao salva como queued, mas o broker esta indisponivel; "
-                "repita a mesma Idempotency-Key para republicar"
+                "repita a mesma Idempotency-Key para republicar",
+                pipeline_run_id=run.pipeline_run_id,
             ) from exc
 
     async def _ensure_queued_event(self, run: RunRecord) -> None:
@@ -341,10 +347,14 @@ def _snapshot(catalog: Catalog, definition: Any) -> dict[str, Any]:
     agents: dict[str, Any] = {}
     llms: dict[str, Any] = {}
     for node in definition.nodes:
-        agent = catalog.agents[(node.agent_id, node.agent_version)]
-        llm = catalog.llms[(node.llm_config_id, node.llm_config_version)]
-        agents[f"{agent.agent_id}@{agent.version}"] = agent.model_dump(mode="json")
-        llms[f"{llm.llm_config_id}@{llm.version}"] = llm.model_dump(mode="json")
+        # Estados determinísticos (verificacao, final) não têm agente nem LLM: o
+        # snapshot registra apenas o que existe.
+        agent = catalog.agents.get((node.agent_id, node.agent_version))
+        llm = catalog.llms.get((node.llm_config_id, node.llm_config_version))
+        if agent is not None:
+            agents[f"{agent.agent_id}@{agent.version}"] = agent.model_dump(mode="json")
+        if llm is not None:
+            llms[f"{llm.llm_config_id}@{llm.version}"] = llm.model_dump(mode="json")
     return {
         "schema_version": 1,
         "pipeline": definition.model_dump(mode="json"),

@@ -1,7 +1,0 @@
-id: gruk_anthropic_node
-version: 1
-agent_ref: gruk@1
-llm_ref: claude_caveman@1
-input_policy: ignore_user
-constant_trigger: Produza novas vocalizações agora.
-timeout_seconds: 60

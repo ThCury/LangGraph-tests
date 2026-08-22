@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from operator import add
@@ -31,6 +31,7 @@ from app.domain import (
     UsageSource,
     utc_now,
 )
+from app.routing import escopo_a_partir_do_estado
 
 _tracer = tracer(__name__)
 
@@ -66,10 +67,25 @@ class NodeState(MessagesState):
     max_duration_seconds: float
     max_total_tokens: int | None
     resume_next_nodes: list[str] | None
+    #: Desfecho nomeado gravado por um estado terminal.
+    desfecho: dict[str, Any] | None
 
 
-NodeAction = Callable[[NodeState], dict[str, Any]]
-AsyncNodeAction = Callable[[NodeState], Awaitable[dict[str, Any]]]
+#: Estado como o LangGraph o entrega às ações e aos roteadores.
+#:
+#: A anotação de tipo de um callable registrado no grafo NÃO é decorativa: o LangGraph
+#: usa ``get_type_hints`` para descobrir o schema de leitura e **filtra** o estado por
+#: ele. Anotar com ``NodeState`` — que é fechado nos canais de plataforma — faz os
+#: canais declarados pela pipeline desaparecerem silenciosamente do estado que o
+#: roteador recebe, e a condição avalia contra ``None``.
+#:
+#: ``NodeState`` continua sendo o contrato de plataforma; este alias é o que atravessa
+#: a fronteira do LangGraph.
+EstadoDeExecucao = dict[str, Any]
+
+
+NodeAction = Callable[[EstadoDeExecucao], dict[str, Any]]
+AsyncNodeAction = Callable[[EstadoDeExecucao], Awaitable[dict[str, Any]]]
 
 
 class InvocationCancelledError(RuntimeError):
@@ -80,8 +96,8 @@ class InvocationCancelledError(RuntimeError):
 class Node:
     name: str
     definition: NodeVersion
-    agent: AgentVersion
-    llm_config: LLMConfigVersion
+    agent: AgentVersion | None
+    llm_config: LLMConfigVersion | None
     action: NodeAction
     async_action: AsyncNodeAction
 
@@ -100,6 +116,10 @@ class NodeFactory:
         timeout_seconds: float = 60,
         node_id: str | None = None,
         version: int = 1,
+        reads: Sequence[str] = (),
+        writes: str | None = None,
+        max_visits: int | None = None,
+        on_visits_exceeded: str | None = None,
     ) -> Node:
         node_name = name or agent.name
         config = llm_config or _infer_llm_config(llm, node_name)
@@ -116,12 +136,16 @@ class NodeFactory:
             context_prompt=context_prompt,
             constant_trigger=constant_trigger,
             timeout_seconds=timeout_seconds,
+            reads=list(reads),
+            writes=writes,
+            max_visits=max_visits,
+            on_visits_exceeded=on_visits_exceeded,
         )
 
-        def execute(state: NodeState) -> dict[str, Any]:
+        def execute(state: EstadoDeExecucao) -> dict[str, Any]:
             return asyncio.run(_execute_node(definition, agent, config, llm, state))
 
-        async def execute_async(state: NodeState) -> dict[str, Any]:
+        async def execute_async(state: EstadoDeExecucao) -> dict[str, Any]:
             return await _execute_node(definition, agent, config, llm, state)
 
         return Node(node_name, definition, agent, config, execute, execute_async)
@@ -181,6 +205,7 @@ async def _execute_node(
         node,
         user_input=user_input,
         previous_messages=previous,
+        canais=escopo_a_partir_do_estado(state) if node.reads else None,
     )
     current_messages = base_messages
     first_attempt = 1
@@ -377,20 +402,23 @@ async def _execute_node(
             )
 
     failed = answer_message is None and attempts[-1].status not in {NodeStatus.CANCELLED}
+    canal = node.writes if not failed else None
     return _state_update(
         node.name,
         attempts,
         [answer_message] if answer_message else [],
         failed=failed,
         visit_no=visit_no,
+        canal_escrito=canal,
+        valor_do_canal=attempts[-1].answer if canal else None,
     )
 
 
 def _record(
     *,
     node: NodeVersion,
-    agent: AgentVersion,
-    config: LLMConfigVersion,
+    agent: AgentVersion | None,
+    config: LLMConfigVersion | None,
     state: NodeState,
     execution_seq: int,
     visit_no: int,
@@ -423,10 +451,13 @@ def _record(
         attempt=attempt,
         node=node.name,
         node_version=node.version,
-        agent=agent.name,
-        agent_version=agent.version,
-        provider=config.provider.value,
-        model=config.model,
+        # Estados determinísticos não têm agente nem provedor. A linha de auditoria
+        # continua uniforme, e `provider="interno"` deixa explícito que nenhum modelo
+        # foi chamado — em vez de fingir um provedor que não existiu.
+        agent=agent.name if agent is not None else node.name,
+        agent_version=agent.version if agent is not None else node.version,
+        provider=config.provider.value if config is not None else "interno",
+        model=config.model if config is not None else node.node_kind.value,
         prompt=prompt,
         user_input_included=node.input_policy is InputPolicy.INCLUDE,
         raw_response=raw_response,
@@ -608,17 +639,24 @@ def _state_update(
     *,
     failed: bool,
     visit_no: int,
+    canal_escrito: str | None = None,
+    valor_do_canal: Any = None,
 ) -> dict[str, Any]:
     usage = TokenUsage()
     for attempt in attempts:
         usage = usage.plus(attempt.usage)
-    return {
+    update: dict[str, Any] = {
         "messages": messages,
         "responses": attempts,
         "usage": usage,
         "node_visits": {node_name: visit_no},
         "failed": failed,
     }
+    if canal_escrito is not None:
+        # O reducer declarado para o canal decide como este valor se combina com o que
+        # já estava lá; aqui só declaramos a escrita.
+        update[canal_escrito] = valor_do_canal
+    return update
 
 
 def _validate_response(raw: str, schema: dict[str, Any]) -> tuple[Any, str | None, list[str]]:

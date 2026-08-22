@@ -1,0 +1,68 @@
+# Exemplo completo de máquina de estados com volta e limite de tentativas:
+#
+#   inicial -> monta_produto -> avalia_produto -> decide -> aprovado
+#                    ^                              |
+#                    +------- recusado --------------+
+#                             (até 3 voltas, depois vai para recusado)
+#
+pipeline: monta_produto
+versao: 1
+nome: Montagem e avaliação de produto
+
+# A interface renderiza o formulário de execução a partir daqui.
+entrada:
+  campos:
+    briefing: {tipo: texto, min_tamanho: 20}
+
+# Canais de estado: os dados que os estados leem e escrevem entre si.
+# O reducer decide como duas escritas no mesmo canal se combinam.
+estado:
+  produto: {tipo: objeto, reducer: substitui}
+  parecer: {tipo: objeto, reducer: substitui}
+  decisao: {tipo: objeto, reducer: substitui}
+
+orcamento:
+  duracao_maxima_segundos: 300
+  tokens_maximos: 20000
+  passos_maximos: 30      # disjuntor do grafo, não regra de negócio
+
+inicial: monta_produto
+
+estados:
+  - estado: monta_produto
+    tipo: agente
+    agente: montador_de_produto@1
+    # `le` substitui o histórico de mensagens: o prompt não cresce a cada volta.
+    le: [entrada, parecer]
+    escreve: produto
+    visitas_maximas: 3
+    ao_exceder_visitas:
+      ir_para: recusado
+      porque: Não convergiu em três tentativas de montagem.
+    vai_para: avalia_produto
+
+  - estado: avalia_produto
+    tipo: agente
+    agente: avaliador_de_produto@1
+    le: [entrada, produto]
+    escreve: parecer
+    vai_para: decide
+
+  # Estado determinístico: avalia a expressão sem chamar modelo, custo zero de token.
+  - estado: decide
+    tipo: verificacao
+    expressao: "parecer.aprovado == true"
+    escreve: decisao
+    saidas:
+      verdadeiro: {ir_para: aprovado}
+      falso: {ir_para: monta_produto}
+
+  - estado: aprovado
+    tipo: final
+    desfecho: aprovado
+    mensagem: Produto aprovado pelo avaliador.
+
+  - estado: recusado
+    tipo: final
+    desfecho: recusado
+    mensagem: Produto recusado.

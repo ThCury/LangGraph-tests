@@ -1,0 +1,26 @@
+agente: escritor
+versao: 2
+nome: Escritor
+descricao: Produz um resumo curto da entrada.
+
+# provedor "fake" devolve respostas fixas: serve para testar a pipeline sem gastar nada.
+llm:
+  provedor: fake
+  modelo: fake-writer-v1
+  timeout_segundos: 10
+  parametros:
+    responses:
+      - '{"summary":"Resumo determinístico criado pelo primeiro node."}'
+    input_tokens: 12
+    output_tokens: 8
+
+instrucoes: Resuma objetivamente a solicitação recebida.
+instrucoes_extra:
+  - Retorne somente JSON compatível com o schema.
+
+saida:
+  summary: {tipo: texto, min_tamanho: 1}
+
+tentativas:
+  maximo: 2
+  repetir_em: [json_invalido, schema_invalido, erro_do_provedor]

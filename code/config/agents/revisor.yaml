@@ -1,0 +1,26 @@
+agente: revisor
+versao: 2
+nome: Revisor
+descricao: Revisa a resposta produzida pelo estado anterior.
+
+llm:
+  provedor: fake
+  modelo: fake-reviewer-v1
+  timeout_segundos: 10
+  parametros:
+    responses:
+      - '{"approved":true,"feedback":"O resumo está no formato esperado."}'
+    input_tokens: 16
+    output_tokens: 9
+
+instrucoes: Revise o resumo anterior e indique se ele pode ser aprovado.
+instrucoes_extra:
+  - Retorne somente JSON compatível com o schema.
+
+saida:
+  approved: booleano
+  feedback: texto
+
+tentativas:
+  maximo: 2
+  repetir_em: [json_invalido, schema_invalido, erro_do_provedor]

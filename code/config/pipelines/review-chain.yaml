@@ -1,0 +1,28 @@
+pipeline: review_chain
+versao: 2
+nome: Chain determinística de escrita e revisão
+
+orcamento:
+  duracao_maxima_segundos: 30
+  tokens_maximos: 200
+  passos_maximos: 5
+
+inicial: escreve
+
+estados:
+  - estado: escreve
+    tipo: agente
+    agente: escritor@2
+    timeout_segundos: 10
+    vai_para: revisa
+
+  - estado: revisa
+    tipo: agente
+    agente: revisor@2
+    contexto: Considere também a resposta JSON produzida pelo estado anterior.
+    timeout_segundos: 10
+    vai_para: pronto
+
+  - estado: pronto
+    tipo: final
+    desfecho: concluido

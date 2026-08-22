@@ -1,8 +1,8 @@
-import type { NodeStatus, RunStatus, Usage } from "../types";
-import { tokenCount } from "../utils/format";
+import type { Usage } from "../types";
+import { rotularStatus, tokenCount } from "../utils/format";
 
-export function StatusBadge({ status }: { status: RunStatus | NodeStatus | string }) {
-  return <span className={`status status--${status}`}>{status.replace("_", " ")}</span>;
+export function StatusBadge({ status }: { status: string }) {
+  return <span className={`status status--${status}`}>{rotularStatus(status)}</span>;
 }
 
 export function UsageCards({ usage }: { usage?: Usage }) {
@@ -40,5 +40,14 @@ export function ErrorBanner({ message }: { message?: string }) {
 }
 
 export function Loading({ label = "Carregando…" }: { label?: string }) {
-  return <div className="loading">{label}</div>;
+  return (
+    <div className="loading">
+      <span className="spinner" aria-hidden /> {label}
+    </div>
+  );
+}
+
+/** Espaço reservado enquanto o dado não chegou. */
+export function Skeleton({ w = "100%", h = 14 }: { w?: number | string; h?: number }) {
+  return <span className="skeleton" style={{ width: w, height: h }} aria-hidden />;
 }

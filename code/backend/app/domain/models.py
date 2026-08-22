@@ -9,7 +9,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
 
 def utc_now() -> datetime:
@@ -75,6 +75,77 @@ class PipelineKind(StrEnum):
     SINGLE_NODE = "single_node"
     CHAIN = "chain"
     GRAPH = "graph"
+
+
+class NodeKind(StrEnum):
+    """Tipo de um estado da pipeline.
+
+    Nem toda etapa é uma chamada de LLM: avaliar, esperar um humano e terminar com um
+    desfecho nomeado são etapas de natureza diferente. Sem este campo, cada uma delas
+    viraria um caso especial dentro do node de agente.
+    """
+
+    AGENTE = "agente"
+    VERIFICACAO = "verificacao"
+    APROVACAO_HUMANA = "aprovacao_humana"
+    FINAL = "final"
+    # Reservados: aceitos pelo modelo, recusados na compilação com mensagem clara.
+    FERRAMENTA = "ferramenta"
+    MAPA = "mapa"
+    SUBPIPELINE = "subpipeline"
+
+
+class ChannelType(StrEnum):
+    """Tipo declarado de um canal de estado."""
+
+    TEXTO = "texto"
+    NUMERO = "numero"
+    INTEIRO = "inteiro"
+    BOOLEANO = "booleano"
+    OBJETO = "objeto"
+    LISTA = "lista"
+
+
+class ChannelReducer(StrEnum):
+    """Como duas escritas no mesmo canal se combinam.
+
+    O reducer é o que dá sentido a um ciclo: ``ACUMULA`` num canal de críticas faz cada
+    volta somar contexto, enquanto ``SUBSTITUI`` mantém o canal com tamanho constante
+    independentemente do número de visitas.
+    """
+
+    SUBSTITUI = "substitui"
+    ACUMULA = "acumula"
+    MESCLA = "mescla"
+    SOMA = "soma"
+    MAXIMO = "maximo"
+
+
+class StateChannel(DomainModel):
+    """Canal de dados que os estados de uma pipeline leem e escrevem."""
+
+    name: str = Field(min_length=1)
+    type: ChannelType = ChannelType.OBJETO
+    reducer: ChannelReducer = ChannelReducer.SUBSTITUI
+
+    @model_validator(mode="after")
+    def validate_combination(self) -> StateChannel:
+        if self.reducer is ChannelReducer.ACUMULA and self.type is not ChannelType.LISTA:
+            raise ValueError(
+                f"Canal {self.name!r}: reducer acumula exige tipo lista, não {self.type.value}"
+            )
+        if self.reducer is ChannelReducer.MESCLA and self.type is not ChannelType.OBJETO:
+            raise ValueError(
+                f"Canal {self.name!r}: reducer mescla exige tipo objeto, não {self.type.value}"
+            )
+        if self.reducer in {ChannelReducer.SOMA, ChannelReducer.MAXIMO} and self.type not in {
+            ChannelType.NUMERO,
+            ChannelType.INTEIRO,
+        }:
+            raise ValueError(
+                f"Canal {self.name!r}: reducer {self.reducer.value} exige tipo numero ou inteiro"
+            )
+        return self
 
 
 class JoinPolicy(StrEnum):
@@ -166,6 +237,18 @@ class RetryPolicy(DomainModel):
         default_factory=lambda: {"invalid_json", "schema_validation_error"}
     )
 
+    @field_serializer("retry_on")
+    def serializar_motivos(self, valor: set[str]) -> list[str]:
+        """Ordem estável ao serializar.
+
+        ``retry_on`` é um conjunto, e a ordem de iteração de um conjunto de strings muda
+        entre processos por causa da randomização de hash. Como este valor entra no
+        snapshot imutável e no checksum da definição, sem ordenar aqui a API e o worker
+        calculam checksums diferentes para o mesmo arquivo e o arranque falha com "já
+        existe com outro checksum" — de forma intermitente e sem ninguém ter editado nada.
+        """
+        return sorted(valor)
+
 
 class AgentVersion(VersionedDefinition):
     agent_id: str = Field(min_length=1)
@@ -180,21 +263,96 @@ class AgentVersion(VersionedDefinition):
 class NodeVersion(VersionedDefinition):
     node_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
-    agent_id: str = Field(min_length=1)
-    agent_version: int = Field(ge=1)
-    llm_config_id: str = Field(min_length=1)
-    llm_config_version: int = Field(ge=1)
+    node_kind: NodeKind = NodeKind.AGENTE
+    #: Obrigatórios para ``node_kind=agente``; ausentes nos demais tipos, que não
+    #: chamam modelo nenhum.
+    agent_id: str | None = Field(default=None, min_length=1)
+    agent_version: int | None = Field(default=None, ge=1)
+    llm_config_id: str | None = Field(default=None, min_length=1)
+    llm_config_version: int | None = Field(default=None, ge=1)
     input_policy: InputPolicy = InputPolicy.INCLUDE
     context_prompt: str | None = None
     constant_trigger: str | None = None
     timeout_seconds: float = Field(default=60, gt=0)
+    #: Canais que este estado lê. Quando preenchido, substitui o histórico de mensagens
+    #: na composição do prompt: é o que impede o prompt de crescer a cada volta de um
+    #: ciclo. Vazio preserva o comportamento original.
+    reads: list[str] = Field(default_factory=list)
+    #: Canal onde a resposta validada é gravada. No máximo um por estado — permitir
+    #: vários transformaria o reducer num conflito silencioso.
+    writes: str | None = Field(default=None, min_length=1)
+    #: Predicado de um estado ``verificacao``, avaliado sem chamar modelo.
+    expression: str | None = Field(default=None, min_length=1)
+    #: Quantas vezes a máquina pode entrar neste estado. Diferente de
+    #: ``RetryPolicy.max_attempts``, que conta tentativas na MESMA visita.
+    max_visits: int | None = Field(default=None, ge=1)
+    #: Estado de destino quando ``max_visits`` se esgota. Obrigatório quando
+    #: ``max_visits`` existe: estourar o limite tem de produzir desfecho nomeado, não
+    #: falha de execução.
+    on_visits_exceeded: str | None = Field(default=None, min_length=1)
+    #: Desfecho legível de um estado ``final`` (por exemplo ``aprovado``/``recusado``).
+    outcome: str | None = Field(default=None, min_length=1)
+    outcome_message: str | None = None
+    #: Pergunta apresentada ao humano num estado ``aprovacao_humana``.
+    approval_prompt: str | None = Field(default=None, min_length=1)
+    approval_on_reject: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_kind(self) -> NodeVersion:
+        exige_agente = self.node_kind is NodeKind.AGENTE
+        tem_agente = self.agent_id is not None and self.llm_config_id is not None
+        if exige_agente and not tem_agente:
+            raise ValueError(
+                f"Estado {self.name!r} do tipo agente precisa de agente e llm"
+            )
+        if not exige_agente and tem_agente:
+            raise ValueError(
+                f"Estado {self.name!r} do tipo {self.node_kind.value} não usa agente nem llm"
+            )
+        if self.node_kind is NodeKind.VERIFICACAO and not self.expression:
+            raise ValueError(f"Estado {self.name!r} do tipo verificacao precisa de expressao")
+        if self.node_kind is NodeKind.FINAL and not self.outcome:
+            raise ValueError(f"Estado {self.name!r} do tipo final precisa de desfecho")
+        if self.node_kind is NodeKind.APROVACAO_HUMANA and not self.approval_prompt:
+            raise ValueError(
+                f"Estado {self.name!r} do tipo aprovacao_humana precisa de pergunta"
+            )
+        if self.max_visits is not None and not self.on_visits_exceeded:
+            raise ValueError(
+                f"Estado {self.name!r} declara visitas_maximas sem ao_exceder_visitas: "
+                "esgotar o limite precisa levar a um estado nomeado"
+            )
+        return self
 
 
 class RouteCondition(DomainModel):
-    """Comparação simples sobre o estado, ex.: ``answer.approved == true``."""
+    """Predicado de uma transição, em uma de duas formas.
 
-    field: str = Field(min_length=1)
-    equals: Any
+    ``expressao`` é a forma preferida e aceita a gramática de ``app.expressions``,
+    incluindo ``and``/``or``/``not`` e comparação de ordem::
+
+        RouteCondition(expression="parecer.aprovado == true and visitas.monta < 3")
+
+    ``field``/``equals`` é a forma original, mantida porque está gravada em snapshots
+    imutáveis de execuções já persistidas. É igualdade estrutural sobre um caminho,
+    com o prefixo ``answer.`` referindo-se à última resposta do node de origem::
+
+        RouteCondition(field="answer.approved", equals=True)
+
+    Exatamente uma das duas formas deve ser informada.
+    """
+
+    field: str | None = Field(default=None, min_length=1)
+    equals: Any = None
+    expression: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_form(self) -> RouteCondition:
+        if self.expression is not None and self.field is not None:
+            raise ValueError("Condição aceita expression ou field, não os dois")
+        if self.expression is None and self.field is None:
+            raise ValueError("Condição precisa de expression ou field")
+        return self
 
 
 class PipelineEdge(DomainModel):
@@ -218,6 +376,10 @@ class PipelineVersion(VersionedDefinition):
     entry_nodes: list[str] = Field(min_length=1)
     finish_nodes: list[str] = Field(min_length=1)
     join_policies: dict[str, JoinPolicy] = Field(default_factory=dict)
+    state_channels: list[StateChannel] = Field(default_factory=list)
+    #: JSON Schema da entrada da pipeline. A interface renderiza o formulário a partir
+    #: dele, em lugar de assumir um único campo de texto livre.
+    input_schema: dict[str, Any] | None = None
     limits: PipelineLimits = Field(default_factory=PipelineLimits)
 
     @model_validator(mode="after")

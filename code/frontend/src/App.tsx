@@ -2,17 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   cancelRun,
-  getRun,
-  getRunAttempts,
+  descreverErro,
   listPipelines,
   listRunsPage,
   startRun,
 } from "./api/client";
 import { ErrorBanner, Loading, StatusBadge } from "./components/Common";
-import { PipelineGraph } from "./components/PipelineGraph";
+import { FlowGraph } from "./components/graph/FlowGraph";
 import { RunInspector } from "./components/RunInspector";
-import { getCachedRunEvents, streamRunEvents } from "./events/runEvents";
-import type { NodeAttempt, Pipeline, PipelineRun, RunEvent, RunFilters } from "./types";
+import { fluxoDe } from "./domain/flow";
+import { useRunLive } from "./state/useRunLive";
+import { useTheme } from "./state/useTheme";
+import type { Pipeline, PipelineRun, RunFilters } from "./types";
 import { formatDate, formatDuration, tokenCount } from "./utils/format";
 
 type Page = "pipelines" | "history" | "run";
@@ -40,74 +41,71 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Ocorreu um erro inesperado.";
 }
 
-function RunMonitor({ partitionId, runId, onBack }: { partitionId: string; runId: string; onBack: () => void }) {
-  const [run, setRun] = useState<PipelineRun>();
-  const [attempts, setAttempts] = useState<NodeAttempt[]>([]);
-  const [events, setEvents] = useState<RunEvent[]>(() => getCachedRunEvents(runId));
-  const [connected, setConnected] = useState(false);
+function RunMonitor({
+  partitionId,
+  runId,
+  onBack,
+}: {
+  partitionId: string;
+  runId: string;
+  onBack: () => void;
+}) {
+  const vivo = useRunLive(partitionId, runId);
   const [cancelling, setCancelling] = useState(false);
-  const [error, setError] = useState("");
-  const refreshTimer = useRef<number | undefined>(undefined);
-
-  const refresh = useCallback(async () => {
-    try {
-      const nextRun = await getRun(partitionId, runId);
-      let nextAttempts = nextRun.attempts || nextRun.responses || [];
-      try {
-        nextAttempts = await getRunAttempts(partitionId, runId);
-      } catch {
-        // O resumo pode trazer as tentativas embutidas durante a projeção inicial.
-      }
-      setRun(nextRun);
-      setAttempts(nextAttempts);
-      setError("");
-    } catch (loadError) {
-      setError(errorMessage(loadError));
-    }
-  }, [partitionId, runId]);
-
-  useEffect(() => { void refresh(); }, [refresh]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void streamRunEvents({
-      partitionId,
-      runId,
-      signal: controller.signal,
-      onConnection: setConnected,
-      onError: (streamError) => setError(streamError.message),
-      onEvent: (event) => {
-        setEvents((current) => current.some((item) => item.event_id === event.event_id) ? current : [...current, event]);
-        window.clearTimeout(refreshTimer.current);
-        refreshTimer.current = window.setTimeout(() => void refresh(), 120);
-      },
-    });
-    return () => {
-      controller.abort();
-      window.clearTimeout(refreshTimer.current);
-    };
-  }, [partitionId, refresh, runId]);
+  const [erroAcao, setErroAcao] = useState("");
 
   async function handleCancel() {
-    if (!window.confirm("Deseja solicitar o cancelamento desta execução? A chamada atual pode terminar antes da interrupção.")) return;
+    if (
+      !window.confirm(
+        "Solicitar o cancelamento desta execução? A chamada atual pode terminar antes da interrupção.",
+      )
+    ) {
+      return;
+    }
     setCancelling(true);
     try {
-      const updated = await cancelRun(partitionId, runId);
-      setRun(updated);
-      setError("");
-    } catch (cancelError) {
-      setError(errorMessage(cancelError));
+      await cancelRun(partitionId, runId);
+      vivo.recarregar();
+      setErroAcao("");
+    } catch (falha) {
+      setErroAcao(errorMessage(falha));
     } finally {
       setCancelling(false);
     }
   }
 
+  const descrito = vivo.erro ? descreverErro(vivo.erro) : null;
+
   return (
     <>
-      <button className="back" onClick={onBack}>← Voltar</button>
-      <ErrorBanner message={error} />
-      {!run ? <Loading label="Carregando execução…" /> : (
-        <RunInspector run={run} attempts={attempts} events={events} streamConnected={connected} cancelling={cancelling} onCancel={() => void handleCancel()} />
+      <button className="back" onClick={onBack}>
+        ← Voltar
+      </button>
+      {erroAcao ? <ErrorBanner message={erroAcao} /> : null}
+      {descrito && !vivo.run ? (
+        <div className="banner banner--error" role="alert">
+          <strong>{descrito.titulo}</strong>
+          {descrito.detalhe ? <> — {descrito.detalhe}</> : null}{" "}
+          <button className="link-button" onClick={vivo.recarregar}>
+            Tentar novamente
+          </button>
+        </div>
+      ) : null}
+      {!vivo.run ? (
+        <Loading label="Carregando execução…" />
+      ) : (
+        <RunInspector
+          run={vivo.run}
+          attempts={vivo.attempts}
+          events={vivo.events}
+          envelope={vivo.envelope}
+          enlace={vivo.enlace}
+          sistema={vivo.sistema}
+          agora={vivo.agora}
+          cancelling={cancelling}
+          onCancel={() => void handleCancel()}
+          onRepublicar={vivo.recarregar}
+        />
       )}
     </>
   );
@@ -126,7 +124,27 @@ function PipelinesPage({
   const [submitting, setSubmitting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const pendingRequest = useRef<{ fingerprint: string; key: string } | undefined>(undefined);
+  // A chave vive em sessionStorage, não num ref: um reload depois de um POST que falhou
+  // geraria chave nova e criaria uma segunda execução para a mesma intenção.
+  const chaveDeIdempotencia = (fingerprint: string): string => {
+    const slot = `run:idem:${fingerprint}`;
+    try {
+      const salva = sessionStorage.getItem(slot);
+      if (salva) return salva;
+      const nova = crypto.randomUUID();
+      sessionStorage.setItem(slot, nova);
+      return nova;
+    } catch {
+      return crypto.randomUUID();
+    }
+  };
+  const limparChave = (fingerprint: string): void => {
+    try {
+      sessionStorage.removeItem(`run:idem:${fingerprint}`);
+    } catch {
+      /* sem storage: nada a limpar */
+    }
+  };
 
   useEffect(() => {
     setLoading(true);
@@ -162,20 +180,28 @@ function PipelinesPage({
         selected.version,
         input,
       ]);
-      if (pendingRequest.current?.fingerprint !== fingerprint) {
-        pendingRequest.current = { fingerprint, key: crypto.randomUUID() };
-      }
       const run = await startRun(
         partitionId,
         selected.pipeline_id,
         selected.version,
         input,
-        pendingRequest.current.key,
+        chaveDeIdempotencia(fingerprint),
       );
-      pendingRequest.current = undefined;
+      limparChave(fingerprint);
       onOpenRun(run.pipeline_run_id);
     } catch (startError) {
-      setError(errorMessage(startError));
+      const descrito = descreverErro(startError);
+      // 503 com a execução já criada: a run existe e é retomável, então abrir a tela dela
+      // é melhor que mostrar um erro e perder o rastro.
+      const runOrfa =
+        startError && typeof startError === "object" && "runId" in startError
+          ? (startError as { runId?: string | null }).runId
+          : null;
+      if (runOrfa) {
+        onOpenRun(runOrfa);
+        return;
+      }
+      setError(descrito.detalhe ? `${descrito.titulo}: ${descrito.detalhe}` : descrito.titulo);
     } finally {
       setSubmitting(false);
     }
@@ -208,7 +234,7 @@ function PipelinesPage({
             <section className="panel">
               <div className="section-title"><div><div className="eyebrow">{selected.kind || "PIPELINE"} · VERSÃO {selected.version}</div><h1>{selected.name}</h1></div></div>
               <p className="muted">{selected.description || "Sem descrição."}</p>
-              <PipelineGraph nodes={selected.nodes || []} edges={selected.edges || []} />
+              <FlowGraph fluxo={fluxoDe(selected.nodes, selected.edges)} />
             </section>
             <section className="panel run-form">
               <div className="eyebrow">NOVA EXECUÇÃO</div>
@@ -316,10 +342,16 @@ function localDateTimeToUtc(value?: string): string | undefined {
 
 export default function App() {
   const initialRoute = useMemo(readRoute, []);
+  const { tema, alternar } = useTheme();
   const [page, setPage] = useState<Page>(initialRoute.page);
   const [runId, setRunId] = useState(initialRoute.runId);
-  const [partitionId, setPartitionId] = useState(() => localStorage.getItem("pipeline:partition-id") || "default");
-  const [partitionDraft, setPartitionDraft] = useState(partitionId);
+  // A partição continua fazendo parte do contrato da API, mas não é uma configuração
+  // operacional da console. Mantemos o valor já salvo para não trocar silenciosamente
+  // o tenant de quem usava a versão anterior da interface.
+  const partitionId = useMemo(
+    () => localStorage.getItem("pipeline:partition-id") || "default",
+    [],
+  );
 
   useEffect(() => {
     const onPopState = () => {
@@ -345,14 +377,6 @@ export default function App() {
     writeRoute("run", nextRunId);
   }
 
-  function savePartition(event: FormEvent) {
-    event.preventDefault();
-    const next = partitionDraft.trim() || "default";
-    localStorage.setItem("pipeline:partition-id", next);
-    setPartitionId(next);
-    navigate("pipelines");
-  }
-
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -362,14 +386,9 @@ export default function App() {
           <button className={page === "history" ? "active" : ""} onClick={() => navigate("history")}><span>◷</span>Histórico</button>
           {page === "run" && <button className="active"><span>●</span>Execução atual</button>}
         </nav>
-        <form className="partition" onSubmit={savePartition}>
-          <label htmlFor="partition">Partição</label>
-          <input id="partition" value={partitionDraft} onChange={(event) => setPartitionDraft(event.target.value)} />
-          <button>Aplicar</button>
-        </form>
       </aside>
       <main>
-        <header className="topbar"><div><span className="eyebrow">CONSOLE</span><h1>{title}</h1></div><div className="topbar__meta"><span>partition_id</span><strong>{partitionId}</strong></div></header>
+        <header className="topbar"><div><span className="eyebrow">CONSOLE</span><h1>{title}</h1></div><div className="topbar__meta"><span>partition_id</span><strong>{partitionId}</strong><button className="tema-toggle" onClick={alternar} title="Alternar tema">{tema === "claro" ? "☀ claro" : tema === "escuro" ? "☾ escuro" : "◐ sistema"}</button></div></header>
         <div className="content">
           {page === "pipelines" && <PipelinesPage partitionId={partitionId} onOpenRun={openRun} />}
           {page === "history" && <HistoryPage partitionId={partitionId} onOpenRun={openRun} />}

@@ -1,0 +1,33 @@
+agente: avaliador_de_produto
+versao: 1
+nome: Avaliador de produto
+descricao: Avalia se o produto montado atende ao briefing.
+
+llm:
+  provedor: fake
+  modelo: fake-avaliador-v1
+  timeout_segundos: 20
+  parametros:
+    # O fake consome uma resposta por chamada e repete a última. Com estas três, o
+    # exemplo demonstra o ciclo: recusa, recusa e aprovação na terceira volta.
+    responses:
+      - '{"aprovado":false,"motivo":"Falta definir o publico-alvo."}'
+      - '{"aprovado":false,"motivo":"Faltam coberturas obrigatorias."}'
+      - '{"aprovado":true,"motivo":"Atende ao briefing."}'
+    input_tokens: 18
+    output_tokens: 12
+
+instrucoes: |
+  Você avalia produtos contra o briefing recebido.
+  Seja rigoroso: recuse se qualquer requisito obrigatório faltar.
+
+instrucoes_extra:
+  - Retorne somente JSON compatível com o schema fornecido.
+
+saida:
+  aprovado: booleano
+  motivo: texto
+
+tentativas:
+  maximo: 2
+  repetir_em: [json_invalido, schema_invalido]

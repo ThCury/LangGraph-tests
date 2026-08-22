@@ -57,7 +57,7 @@ def _body(prompt: str = "ola") -> dict:
     return {
         "partition_id": "default",
         "pipeline_id": "caveman_pipeline",
-        "pipeline_version": 1,
+        "pipeline_version": 2,
         "input": {"prompt": prompt},
     }
 
@@ -198,7 +198,7 @@ async def test_sse_closes_after_terminal_high_water(api_stack) -> None:
     run = await service.start_run(
         partition_id="default",
         pipeline_id="caveman_pipeline",
-        pipeline_version=1,
+        pipeline_version=2,
         input_value={"prompt": "teste"},
         idempotency_key="terminal-sse-1",
         requested_by="test",
@@ -244,7 +244,7 @@ async def test_sse_terminal_detection_paginates_long_timeline(api_stack) -> None
     run = await service.start_run(
         partition_id="default",
         pipeline_id="caveman_pipeline",
-        pipeline_version=1,
+        pipeline_version=2,
         input_value={"prompt": "teste"},
         idempotency_key="terminal-sse-long-1",
         requested_by="test",

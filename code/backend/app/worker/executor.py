@@ -37,6 +37,7 @@ from app.domain import (
     AgentVersion,
     LLMConfigVersion,
     NodeExecution,
+    NodeKind,
     NodeStatus,
     PipelineEdge,
     PipelineStatus,
@@ -44,6 +45,11 @@ from app.domain import (
     TokenUsage,
 )
 from app.pipeline import Pipeline
+from app.routing import (
+    condicao_satisfeita,
+    escopo_a_partir_do_estado,
+    redirecionar_por_visitas,
+)
 
 logger = logging.getLogger(__name__)
 _TERMINAL = {
@@ -642,6 +648,13 @@ class ExecutionTracker:
     messages: list[BaseMessage] = field(default_factory=list)
     pending_superstep_messages: dict[str, BaseMessage] = field(default_factory=dict)
     node_visits: dict[str, int] = field(default_factory=dict)
+    #: Canais de estado declarados pela pipeline, na visão durável do worker.
+    #:
+    #: Sem eles, `_routing_state` não vê `decisao`/`produto`/`parecer` e uma condição
+    #: como `decisao.resultado == true` avalia FALSO aqui e VERDADEIRO no grafo. O
+    #: sintoma não é um erro de roteamento: o grafo vai para o desfecho certo, o worker
+    #: grava outra fronteira, reinvoca o grafo e a máquina roda de novo em círculo.
+    canais: dict[str, Any] = field(default_factory=dict)
     current_nodes: set[str] = field(default_factory=set)
     seen_attempts: set[tuple[str, int, int]] = field(default_factory=set)
     started_events: set[UUID] = field(default_factory=set)
@@ -820,6 +833,9 @@ class ExecutionTracker:
                 str(key): int(value)
                 for key, value in state.get("node_visits", {}).items()
             }
+            # Checkpoint gravado antes desta versão não tem a chave: `.get` devolve {} e a
+            # retomada segue sem canais, sem exigir migração de dados.
+            tracker.canais = dict(state.get("canais") or {})
             tracker.responses = [
                 NodeExecution.model_validate(item) for item in state.get("responses", [])
             ]
@@ -902,6 +918,7 @@ class ExecutionTracker:
             user_context = {}
         supplied.update(
             {
+                **self.canais,
                 "messages": self.messages,
                 "responses": self.responses,
                 "usage": self.usage,
@@ -939,6 +956,7 @@ class ExecutionTracker:
         )
         supplied.update(
             {
+                **self.canais,
                 "messages": self.messages,
                 "responses": self.responses,
                 "usage": self.usage,
@@ -1296,9 +1314,18 @@ class ExecutionTracker:
         )
         self.current_nodes.discard(node_name)
         if attempt.status == NodeStatus.COMPLETED.value and attempt.answer is not None:
-            self.pending_superstep_messages[node_name] = AIMessage(
-                content=json.dumps(attempt.answer, ensure_ascii=False)
+            node_spec = _node_by_name(
+                self.pipeline.definition, node_name, tolerante=True
             )
+            if node_spec is not None and node_spec.writes:
+                self.canais[node_spec.writes] = attempt.answer
+            # Estado determinístico não fala com modelo: injetar a resposta dele no
+            # histórico de mensagens gastaria token de todo agente seguinte para
+            # transportar `{"resultado": true}`.
+            if node_spec is None or node_spec.node_kind is NodeKind.AGENTE:
+                self.pending_superstep_messages[node_name] = AIMessage(
+                    content=json.dumps(attempt.answer, ensure_ascii=False)
+                )
         elif attempt.status == NodeStatus.CANCELLED.value and not self.failed:
             self.cancelled = True
         else:
@@ -1493,24 +1520,26 @@ def _next_nodes(
             selected_edges.extend(edges)
     targets: set[str] = set()
     for edge in selected_edges:
-        policy = definition.join_policies.get(edge.target)
+        # Mesmo redirecionamento por visitas que o roteador do grafo aplica: se os dois
+        # lados discordassem, a fronteira durável apontaria para um estado diferente do
+        # que o grafo executou.
+        destino = redirecionar_por_visitas(definition, edge.target, visits)
+        policy = definition.join_policies.get(destino)
         if policy is None:
-            targets.add(edge.target)
+            targets.add(destino)
             continue
         if policy.value == "any":
-            if edge.target not in join_fired and visits.get(edge.target, 0) == 0:
-                targets.add(edge.target)
-                join_fired.add(edge.target)
+            if destino not in join_fired and visits.get(destino, 0) == 0:
+                targets.add(destino)
+                join_fired.add(destino)
             continue
-        arrivals = join_arrivals.setdefault(edge.target, set())
+        arrivals = join_arrivals.setdefault(destino, set())
         arrivals.add(edge.source)
         required = {
-            candidate.source
-            for candidate in definition.edges
-            if candidate.target == edge.target
+            candidate.source for candidate in definition.edges if candidate.target == destino
         }
         if required <= arrivals:
-            targets.add(edge.target)
+            targets.add(destino)
             arrivals.difference_update(required)
     return targets
 
@@ -1522,20 +1551,17 @@ def _condition_matches(
     route_state: dict[str, Any],
 ) -> bool:
     assert edge.condition is not None
-    if edge.condition.field.startswith("answer."):
-        matching = [
-            item.answer
-            for item in responses
-            if item.node == source and item.answer is not None
-        ]
-        value: Any = matching[-1] if matching else None
-        parts = edge.condition.field.split(".")[1:]
-    else:
-        value = route_state
-        parts = edge.condition.field.split(".")
-    for part in parts:
-        value = value.get(part) if isinstance(value, dict) else getattr(value, part, None)
-    return value == edge.condition.equals
+    return condicao_satisfeita(
+        edge.condition,
+        origem=source,
+        respostas=responses,
+        escopo=escopo_a_partir_do_estado(route_state),
+        estado_legado=route_state,
+    )
+
+
+#: Identificador usado na auditoria de estados que não chamam modelo.
+_SEM_LLM = "__sem_llm__"
 
 
 def _attempt_record(
@@ -1547,8 +1573,8 @@ def _attempt_record(
     max_bytes: int,
 ) -> AttemptRecord:
     node = _node_by_name(catalog.pipeline(run.pipeline_id, run.pipeline_version), execution.node)
-    agent = catalog.agents[(node.agent_id, node.agent_version)]
-    llm = catalog.llms[(node.llm_config_id, node.llm_config_version)]
+    agent = catalog.agents.get((node.agent_id, node.agent_version))
+    llm = catalog.llms.get((node.llm_config_id, node.llm_config_version))
     prompt = json.dumps(original_input, ensure_ascii=False, default=str)
     effective = json.dumps(execution.prompt, ensure_ascii=False, default=str)
     raw = execution.raw_response
@@ -1585,11 +1611,11 @@ def _attempt_record(
         node=execution.node,
         node_id=node.node_id,
         node_version=node.version,
-        agent=agent.name,
-        agent_id=agent.agent_id,
-        agent_version=agent.version,
-        llm_config_id=llm.llm_config_id,
-        llm_config_version=llm.version,
+        agent=agent.name if agent is not None else node.name,
+        agent_id=agent.agent_id if agent is not None else node.node_id,
+        agent_version=agent.version if agent is not None else node.version,
+        llm_config_id=llm.llm_config_id if llm is not None else _SEM_LLM,
+        llm_config_version=llm.version if llm is not None else 1,
         provider=execution.provider,
         model=execution.model,
         status=status,
@@ -1723,8 +1749,13 @@ def _bounded_event_data(
     return bounded
 
 
-def _node_by_name(definition: PipelineVersion, name: str) -> Any:
-    return next(node for node in definition.nodes if node.name == name)
+def _node_by_name(
+    definition: PipelineVersion, name: str, *, tolerante: bool = False
+) -> Any:
+    encontrado = next((node for node in definition.nodes if node.name == name), None)
+    if encontrado is None and not tolerante:
+        raise StopIteration(name)
+    return encontrado
 
 
 def _is_final_attempt(attempt: AttemptRecord, catalog: Catalog, node: Any) -> bool:

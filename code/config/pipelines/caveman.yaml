@@ -1,0 +1,24 @@
+# Uma pipeline = um arquivo. Os estados e as transições ficam aqui.
+pipeline: caveman_pipeline
+versao: 2
+nome: Pipeline do homem das cavernas
+
+orcamento:
+  duracao_maxima_segundos: 90
+  tokens_maximos: 300
+  passos_maximos: 4
+
+inicial: gruk_fala
+
+estados:
+  - estado: gruk_fala
+    tipo: agente
+    agente: gruk@2
+    ignora_entrada_do_usuario: true
+    gatilho_fixo: Produza novas vocalizações agora.
+    timeout_segundos: 60
+    vai_para: pronto
+
+  - estado: pronto
+    tipo: final
+    desfecho: concluido

@@ -1,0 +1,36 @@
+agente: montador_de_produto
+versao: 1
+nome: Montador de produto
+descricao: Monta uma proposta de produto a partir do briefing e das críticas anteriores.
+
+llm:
+  provedor: fake
+  modelo: fake-montador-v1
+  timeout_segundos: 20
+  parametros:
+    # Uma resposta por volta, corrigindo o que o parecer anterior apontou.
+    responses:
+      - '{"titulo":"Seguro Vida","publico":"","itens":["morte","invalidez","assistencia"]}'
+      - '{"titulo":"Seguro Vida Essencial","publico":"adultos 25-45","itens":["morte","invalidez","assistencia"]}'
+      - '{"titulo":"Seguro Vida Essencial","publico":"adultos 25-45","itens":["morte","invalidez","assistencia funeral","doencas graves"]}'
+    input_tokens: 20
+    output_tokens: 30
+
+instrucoes: |
+  Você monta produtos de seguro a partir de um briefing.
+  Se receber um parecer com críticas, corrija exatamente o que foi apontado.
+
+instrucoes_extra:
+  - Retorne somente JSON compatível com o schema fornecido.
+
+saida:
+  titulo: {tipo: texto, min_tamanho: 3}
+  publico: texto
+  itens:
+    tipo: lista
+    de: texto
+    min_itens: 3
+
+tentativas:
+  maximo: 2
+  repetir_em: [json_invalido, schema_invalido]

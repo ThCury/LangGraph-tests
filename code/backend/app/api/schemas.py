@@ -87,10 +87,18 @@ class RunResponse(ApiModel):
                 {
                     "id": node.get("node_id") or node.get("name"),
                     "name": node.get("name"),
+                    # O tipo do estado precisa vir do snapshot: sem ele, a interface
+                    # desenha uma verificação ou um estado final como se fossem agentes.
+                    "kind": node.get("node_kind"),
                     "agent": agent.get("name") or node.get("agent_id"),
                     "agent_id": node.get("agent_id"),
                     "model": llm.get("model"),
                     "llm_config_id": node.get("llm_config_id"),
+                    "outcome": node.get("outcome"),
+                    "reads": node.get("reads") or [],
+                    "writes": node.get("writes"),
+                    "expression": node.get("expression"),
+                    "max_visits": node.get("max_visits"),
                     "status": "running"
                     if node.get("name") in run.current_nodes
                     else None,

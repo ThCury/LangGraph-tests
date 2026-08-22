@@ -1,0 +1,32 @@
+# Mesmo agente Gruk, outra LLM: o estado sobrescreve o bloco `llm` do agente.
+pipeline: caveman_anthropic_pipeline
+versao: 2
+nome: Pipeline do homem das cavernas (Anthropic)
+
+orcamento:
+  duracao_maxima_segundos: 90
+  tokens_maximos: 300
+  passos_maximos: 4
+
+inicial: gruk_fala
+
+estados:
+  - estado: gruk_fala
+    tipo: agente
+    agente: gruk@2
+    llm:
+      provedor: anthropic
+      modelo: claude-haiku-4-5-20251001
+      credencial: env://CLAUDE_API_KEY
+      temperatura: 1.0
+      tokens_maximos: 80
+      timeout_segundos: 60
+      parametros:
+        max_retries: 2
+    ignora_entrada_do_usuario: true
+    gatilho_fixo: Produza novas vocalizações agora.
+    vai_para: pronto
+
+  - estado: pronto
+    tipo: final
+    desfecho: concluido

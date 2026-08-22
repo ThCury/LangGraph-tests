@@ -20,10 +20,18 @@ from app.domain import (
     PipelineLimits,
     PipelineVersion,
     RouteCondition,
+    StateChannel,
     TokenUsage,
     utc_now,
 )
-from app.node import Node, NodeState
+from app.node import EstadoDeExecucao, Node, NodeState
+from app.routing import (
+    condicao_satisfeita,
+    escopo_a_partir_do_estado,
+    estado_por_nome,
+    redirecionar_por_visitas,
+)
+from app.state import StateFactory, valores_iniciais
 
 
 class PipelineIterationLimitError(RuntimeError):
@@ -44,6 +52,8 @@ class Pipeline:
         agents = []
         seen_agents: set[tuple[str, int]] = set()
         for node in self.nodes:
+            if node.llm_config is None or node.agent is None:
+                continue
             llm_key = (node.llm_config.llm_config_id, node.llm_config.version)
             if llm_key not in seen_llms:
                 llm = node.llm_config.model_dump(mode="json", exclude={"credential_ref"})
@@ -122,46 +132,6 @@ class Pipeline:
         )
         return self.compiled.astream(state, config=runtime_config, **kwargs)
 
-    def next_nodes_after(self, node_name: str, state: NodeState) -> list[str]:
-        """Resolve the durable continuation to store beside a checkpoint."""
-
-        if state.get("failed", False) or state.get("cancel_requested", False):
-            return []
-        if sum(state.get("node_visits", {}).values()) >= self.definition.limits.max_iterations:
-            return []
-        source_edges = [
-            edge for edge in self.definition.edges if edge.source == node_name
-        ]
-        if node_name in (self.routers or {}):
-            target = (self.routers or {})[node_name](state)
-            return [] if target == "__end__" else [target]
-        conditional = [edge for edge in source_edges if edge.condition is not None]
-        if conditional:
-            target = _condition_router(
-                source_edges, self.definition.limits.max_iterations
-            )(state)
-            return [] if target == "__end__" else [target]
-        if source_edges:
-            completed = set(state.get("node_visits", {})) | {node_name}
-            ready: list[str] = []
-            for edge in source_edges:
-                policy = self.definition.join_policies.get(edge.target)
-                if policy is JoinPolicy.ALL:
-                    required = {
-                        candidate.source
-                        for candidate in self.definition.edges
-                        if candidate.target == edge.target
-                    }
-                    if not required <= completed:
-                        continue
-                elif policy is JoinPolicy.ANY and edge.target in state.get(
-                    "node_visits", {}
-                ):
-                    continue
-                ready.append(edge.target)
-            return ready
-        return []
-
 
 class PipelineFactory:
     @classmethod
@@ -224,6 +194,7 @@ class PipelineFactory:
         limits: PipelineLimits | None = None,
         routers: Mapping[str, Callable[[NodeState], str]] | None = None,
         join_policies: Mapping[str, JoinPolicy | str] | None = None,
+        state_channels: Sequence[StateChannel] = (),
     ) -> Pipeline:
         cls._validate_nodes(nodes)
         normalized_edges = [
@@ -255,6 +226,7 @@ class PipelineFactory:
             finish_nodes=list(finish_nodes),
             join_policies=normalized_join_policies,
             limits=effective_limits,
+            state_channels=list(state_channels),
         )
 
         all_join_targets = {
@@ -267,7 +239,7 @@ class PipelineFactory:
             for target, policy in normalized_join_policies.items()
             if policy is JoinPolicy.ANY
         }
-        graph = StateGraph(NodeState)
+        graph = StateGraph(StateFactory.construir(definition.state_channels))
         for node in nodes:
             sync_action = node.action
             async_action = node.async_action
@@ -298,6 +270,20 @@ class PipelineFactory:
             if any(edge.condition is not None for edge in source_edges)
         }
 
+        def _com_escapes(alvos: Sequence[str]) -> dict[str, str]:
+            """Amplia o mapa de destinos com os estados de escape por visita.
+
+            Sem isto, uma transição redirecionada por ``visitas_maximas`` apontaria para
+            um destino ausente do ``path_map`` e o LangGraph levantaria erro em runtime.
+            """
+            mapa = {alvo: alvo for alvo in alvos}
+            for alvo in alvos:
+                estado = estado_por_nome(definition, alvo)
+                escape = estado.on_visits_exceeded if estado else None
+                if escape:
+                    mapa[escape] = escape
+            return mapa
+
         for source, declared_source_edges in outgoing_edges.items():
             source_edges = [
                 edge
@@ -312,15 +298,15 @@ class PipelineFactory:
                 target = source_edges[0].target
                 graph.add_conditional_edges(
                     source,
-                    _guarded_route(target, source),
-                    {target: target, "__end__": END},
+                    _guarded_route(target, source, definition),
+                    {**_com_escapes([target]), "__end__": END},
                 )
             else:
                 targets = [edge.target for edge in source_edges]
                 graph.add_conditional_edges(
                     source,
-                    _guarded_fanout(targets, source),
-                    {**{target: target for target in targets}, "__end__": END},
+                    _guarded_fanout(targets, source, definition),
+                    {**_com_escapes(targets), "__end__": END},
                 )
 
         for target in all_join_targets:
@@ -343,11 +329,11 @@ class PipelineFactory:
         for source, source_edges in conditional.items():
             if source in (routers or {}):
                 continue
-            path_map = {edge.target: edge.target for edge in source_edges}
+            path_map = _com_escapes([edge.target for edge in source_edges])
             path_map["__end__"] = END
             graph.add_conditional_edges(
                 source,
-                _condition_router(source_edges, effective_limits.max_iterations),
+                _condition_router(source_edges, effective_limits.max_iterations, definition),
                 path_map,
             )
 
@@ -397,8 +383,22 @@ class PipelineFactory:
         join_policies: Mapping[str, JoinPolicy],
     ) -> None:
         known = {node.name for node in nodes}
+        # Um estado com visitas_maximas cria transições implícitas: toda aresta que
+        # aponta para ele também pode desviar para o seu estado de escape. Sem
+        # considerá-las, o escape parece inalcançável e o ciclo parece sem saída.
+        escapes = {
+            node.name: node.definition.on_visits_exceeded
+            for node in nodes
+            if node.definition.max_visits is not None and node.definition.on_visits_exceeded
+        }
+        implicitas = [
+            PipelineEdge(source=edge.source, target=escapes[edge.target])
+            for edge in edges
+            if edge.target in escapes
+        ]
+        efetivas = [*edges, *implicitas]
         referenced = set(entry_nodes) | set(finish_nodes)
-        referenced |= {edge.source for edge in edges} | {edge.target for edge in edges}
+        referenced |= {edge.source for edge in efetivas} | {edge.target for edge in efetivas}
         referenced |= set(routers)
         unknown = referenced - known
         if unknown:
@@ -433,13 +433,13 @@ class PipelineFactory:
                     f"Junção all em {target} não aceita predecessores com router: "
                     + ", ".join(sorted(routed_sources))
                 )
-        reachable = _reachable(set(entry_nodes), edges)
+        reachable = _reachable(set(entry_nodes), efetivas)
         unreachable = known - reachable
         if unreachable:
             raise ValueError(f"Nodes inalcançáveis: {', '.join(sorted(unreachable))}")
         if not (set(finish_nodes) & reachable):
             raise ValueError("Nenhum node final é alcançável")
-        cycles = _cycles(known, edges)
+        cycles = _cycles(known, efetivas)
         grouped: dict[str, list[PipelineEdge]] = defaultdict(list)
         for edge in edges:
             grouped[edge.source].append(edge)
@@ -453,7 +453,7 @@ class PipelineFactory:
                     f"Node {source} possui mais de uma rota fallback incondicional"
                 )
         for cycle in cycles:
-            if not _cycle_has_controlled_exit(cycle, edges, set(routers)):
+            if not _cycle_has_controlled_exit(cycle, efetivas, set(routers)):
                 path = " -> ".join([*sorted(cycle), sorted(cycle)[0]])
                 raise ValueError(f"Ciclo sem condição de saída: {path}")
         if cycles and limits.max_iterations < 1:
@@ -490,6 +490,7 @@ def _initial_state(
     context.setdefault("_node_sequence_count", len(definition.nodes))
     limits = definition.limits
     return {
+        **valores_iniciais(definition.state_channels),
         **supplied,
         "user_input": user_input,
         "pipeline_run_id": run_id,
@@ -509,10 +510,14 @@ def _initial_state(
     }
 
 
-def _condition_router(edges: Sequence[PipelineEdge], max_iterations: int):
+def _condition_router(
+    edges: Sequence[PipelineEdge],
+    max_iterations: int,
+    definition: PipelineVersion | None = None,
+):
     fallback_targets = [edge.target for edge in edges if edge.condition is None]
 
-    def route(state: NodeState) -> str:
+    def route(state: EstadoDeExecucao) -> str:
         source = edges[0].source if edges else ""
         if _stop_routes(state, source):
             return "__end__"
@@ -522,23 +527,33 @@ def _condition_router(edges: Sequence[PipelineEdge], max_iterations: int):
             )
         for edge in edges:
             if edge.condition and _matches(state, edge.condition, edge.source):
-                return edge.target
-        return fallback_targets[0] if fallback_targets else "__end__"
+                return _redirecionar(definition, edge.target, state)
+        if fallback_targets:
+            return _redirecionar(definition, fallback_targets[0], state)
+        return "__end__"
 
     return route
 
 
-def _guarded_route(target: str, source: str):
-    def route(state: NodeState) -> str:
+def _redirecionar(
+    definition: PipelineVersion | None, destino: str, state: EstadoDeExecucao
+) -> str:
+    if definition is None:
+        return destino
+    return redirecionar_por_visitas(definition, destino, state.get("node_visits", {}))
+
+
+def _guarded_route(target: str, source: str, definition: PipelineVersion | None = None):
+    def route(state: EstadoDeExecucao) -> str:
         if _stop_routes(state, source):
             return "__end__"
-        return target
+        return _redirecionar(definition, target, state)
 
     return route
 
 
 def _entry_router(entry_nodes: Sequence[str]):
-    def route(state: NodeState) -> str | list[str]:
+    def route(state: EstadoDeExecucao) -> str | list[str]:
         resume = state.get("resume_next_nodes")
         if resume is not None:
             return list(resume) if resume else "__end__"
@@ -547,17 +562,19 @@ def _entry_router(entry_nodes: Sequence[str]):
     return route
 
 
-def _guarded_fanout(targets: Sequence[str], source: str):
-    def route(state: NodeState) -> str | list[str]:
+def _guarded_fanout(
+    targets: Sequence[str], source: str, definition: PipelineVersion | None = None
+):
+    def route(state: EstadoDeExecucao) -> str | list[str]:
         if _stop_routes(state, source):
             return "__end__"
-        return list(targets)
+        return [_redirecionar(definition, target, state) for target in targets]
 
     return route
 
 
 def _guard_join_action(action: Callable[[NodeState], dict[str, Any]]):
-    def guarded(state: NodeState) -> dict[str, Any]:
+    def guarded(state: EstadoDeExecucao) -> dict[str, Any]:
         if state.get("failed", False) or state.get("cancel_requested", False):
             return {}
         return action(state)
@@ -566,7 +583,7 @@ def _guard_join_action(action: Callable[[NodeState], dict[str, Any]]):
 
 
 def _guard_join_async_action(action: Callable[[NodeState], Any]):
-    async def guarded(state: NodeState) -> dict[str, Any]:
+    async def guarded(state: EstadoDeExecucao) -> dict[str, Any]:
         if state.get("failed", False) or state.get("cancel_requested", False):
             return {}
         return await action(state)
@@ -577,7 +594,7 @@ def _guard_join_async_action(action: Callable[[NodeState], Any]):
 def _guard_any_join_action(
     node_name: str, action: Callable[[NodeState], dict[str, Any]]
 ):
-    def guarded(state: NodeState) -> dict[str, Any]:
+    def guarded(state: EstadoDeExecucao) -> dict[str, Any]:
         if state.get("node_visits", {}).get(node_name, 0) > 0:
             return {"route": f"__skip_routes__:{node_name}"}
         if state.get("failed", False) or state.get("cancel_requested", False):
@@ -588,7 +605,7 @@ def _guard_any_join_action(
 
 
 def _guard_any_join_async_action(node_name: str, action: Callable[[NodeState], Any]):
-    async def guarded(state: NodeState) -> dict[str, Any]:
+    async def guarded(state: EstadoDeExecucao) -> dict[str, Any]:
         if state.get("node_visits", {}).get(node_name, 0) > 0:
             return {"route": f"__skip_routes__:{node_name}"}
         if state.get("failed", False) or state.get("cancel_requested", False):
@@ -601,7 +618,7 @@ def _guard_any_join_async_action(node_name: str, action: Callable[[NodeState], A
 def _guard_router(
     source: str, route: Callable[[NodeState], str], max_iterations: int
 ):
-    def guarded(state: NodeState) -> str:
+    def guarded(state: EstadoDeExecucao) -> str:
         if _stop_routes(state, source):
             return "__end__"
         if sum(state.get("node_visits", {}).values()) >= max_iterations:
@@ -622,24 +639,14 @@ def _stop_routes(state: NodeState, source: str) -> bool:
 
 
 def _matches(state: NodeState, condition: RouteCondition, source: str) -> bool:
-    if condition.field.startswith("answer."):
-        completed: list[Any] = []
-        for item in state.get("responses", []):
-            item_node = item.get("node") if isinstance(item, dict) else item.node
-            answer = item.get("answer") if isinstance(item, dict) else item.answer
-            if item_node == source and answer is not None:
-                completed.append(answer)
-        value = completed[-1] if completed else None
-        parts = condition.field.split(".")[1:]
-    else:
-        value = state
-        parts = condition.field.split(".")
-    for part in parts:
-        if isinstance(value, dict):
-            value = value.get(part)
-        else:
-            value = getattr(value, part, None)
-    return value == condition.equals
+    """Delega para a decisão compartilhada em ``app.routing``."""
+    return condicao_satisfeita(
+        condition,
+        origem=source,
+        respostas=state.get("responses", []),
+        escopo=escopo_a_partir_do_estado(state),
+        estado_legado=state,
+    )
 
 
 def _started_at(value: Any) -> datetime:

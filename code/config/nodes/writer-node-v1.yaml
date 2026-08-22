@@ -1,7 +1,0 @@
-id: writer_node
-version: 1
-name: writer_node
-agent_ref: writer@1
-llm_ref: fake_writer@1
-input_policy: include
-timeout_seconds: 10

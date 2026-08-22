@@ -1,8 +1,0 @@
-id: reviewer_node
-version: 1
-name: reviewer_node
-agent_ref: reviewer@1
-llm_ref: fake_reviewer@1
-input_policy: include
-context_prompt: Considere também a resposta JSON produzida pelo node anterior.
-timeout_seconds: 10

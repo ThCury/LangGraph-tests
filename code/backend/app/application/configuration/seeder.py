@@ -147,7 +147,7 @@ def catalog_seed_records(catalog: Catalog) -> list[SeedRecord]:
             "system_prompt": definition.system_prompt,
             "extra_prompts": definition.extra_prompts,
             "response_schema": definition.response_schema,
-            "retry_policy": definition.retry_policy.model_dump(mode="json"),
+            "retry_policy": _politica_canonica(definition.retry_policy),
         }
         records.append(_seed_record("agent", definition, payload))
     for definition in sorted(catalog.nodes.values(), key=_sort_key):
@@ -193,11 +193,7 @@ def _seed_record(
     definition: LLMConfigVersion | AgentVersion | NodeVersion | PipelineVersion,
     payload: dict[str, Any],
 ) -> SeedRecord:
-    definition_id = next(
-        getattr(definition, attribute)
-        for attribute in ("llm_config_id", "agent_id", "node_id", "pipeline_id")
-        if hasattr(definition, attribute)
-    )
+    definition_id = _definition_id(definition)
     # The checksum covers every immutable field, not only the storage payload.
     # This prevents a renamed definition from silently reusing the same version.
     checksum_payload = {
@@ -231,6 +227,10 @@ def _canonical_json(value: Any) -> str:
             return item.isoformat()
         if isinstance(item, Enum):
             return item.value
+        if isinstance(item, (set, frozenset)):
+            # Conjunto não tem ordem, e a de iteração muda entre processos. Ordenar aqui
+            # é a última linha de defesa do determinismo do checksum.
+            return sorted(str(elemento) for elemento in item)
         raise TypeError(f"Tipo não serializável no checksum: {type(item).__name__}")
 
     return json.dumps(
@@ -242,8 +242,39 @@ def _canonical_json(value: Any) -> str:
     )
 
 
-def _sort_key(value: Any) -> tuple[str, int]:
-    for attribute in ("llm_config_id", "agent_id", "node_id", "pipeline_id"):
-        if hasattr(value, attribute):
-            return str(getattr(value, attribute)), int(value.version)
+def _politica_canonica(policy: Any) -> dict[str, Any]:
+    """Serializa a política de tentativas com ordem estável.
+
+    ``RetryPolicy.retry_on`` é um ``set``, e a ordem de iteração de um conjunto de
+    strings muda entre processos por causa da randomização de hash do Python. Como o
+    valor entra no checksum da definição, isso fazia a API e o worker calcularem
+    checksums diferentes para o MESMO arquivo — e o arranque falhava com "já existe com
+    outro checksum", de forma intermitente e sem relação com qualquer edição.
+    """
+    dados = policy.model_dump(mode="json")
+    valor = dados.get("retry_on")
+    if isinstance(valor, (list, set, frozenset)):
+        dados["retry_on"] = sorted(str(item) for item in valor)
+    return dados
+
+
+def _definition_id(value: Any) -> str:
+    """Identificador de uma definição, decidido pelo tipo.
+
+    Escolher por presença de atributo estava errado: ``NodeVersion`` também tem
+    ``llm_config_id``, então um node era identificado pela LLM que ele usa. O sintoma só
+    apareceu quando estados sem LLM passaram a existir e o identificador virou ``None``.
+    """
+    if isinstance(value, NodeVersion):
+        return value.node_id
+    if isinstance(value, AgentVersion):
+        return value.agent_id
+    if isinstance(value, LLMConfigVersion):
+        return value.llm_config_id
+    if isinstance(value, PipelineVersion):
+        return value.pipeline_id
     raise TypeError(type(value).__name__)
+
+
+def _sort_key(value: Any) -> tuple[str, int]:
+    return _definition_id(value), int(value.version)
